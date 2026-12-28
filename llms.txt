@@ -1,0 +1,17 @@
+# private-agent-mandates
+
+Commitment-backed spending mandates for autonomous AI agents with private depth-16 recipient allowlists, fresh ASP Proof of Innocence checks, and 1-block EIP-8571-style keystore kill-switches.
+
+## Commands
+
+- cd protocol && forge test -vv
+- cd protocol && sh scripts/fuzz-commit-seeded.sh
+- cd protocol/sdk && npm test
+
+## Contracts
+
+- protocol/src/PrivateAgentMandateVault.sol
+
+## Limits
+
+Unaudited reference implementation, native ETH only. Policy and accumulator commitments are opened in calldata (no ZK circuit included yet); no mainnet deployment.

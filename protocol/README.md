@@ -1,6 +1,6 @@
 # Private Agent Mandate Vault (protocol layer)
 
-Local research build. Nothing here is deployed, audited or pushed.
+Reference implementation. Not audited and not deployed on mainnet.
 
 Institutions and power users want autonomous AI agents to pay through stealth / HTTP 402 channels
 without leaking their treasury graph, and without risking an unbounded drain if the agent is

@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit --typeRoots ../../../.pam-sdk-node_modules/@types && tsc -p tsconfig.test.json --typeRoots ../../../.pam-sdk-node_modules/@types",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --test test/*.test.ts",
     "fixtures": "node test/generate-fixtures.ts"
   }
