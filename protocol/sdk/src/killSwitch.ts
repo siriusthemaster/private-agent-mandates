@@ -1,0 +1,83 @@
+// EIP-8571-style keystore kill switch helpers: instant revocation and keystore-root rotation.
+// These only build calldata and local state transitions; they never sign or broadcast.
+import { keccak_256 } from "../vendor/hashes/sha3.js";
+import { type Hex, assertHex32, bytesToHex, hexToBytes } from "./bytes.ts";
+import { keystoreRoot } from "./policy.ts";
+import type { KeystoreState } from "./mandateProver.ts";
+
+function selector(sig: string): Hex {
+  return bytesToHex(keccak_256(new TextEncoder().encode(sig)).slice(0, 4));
+}
+
+export const SELECTORS = {
+  revokeMandate: selector("revokeMandate(bytes32)"),
+  rotateKeystoreRoot: selector("rotateKeystoreRoot(bytes32,bytes32,address)"),
+  withdrawMandate: selector("withdrawMandate(bytes32,address,uint256)"),
+} as const;
+
+function word32(hex: string): Uint8Array {
+  const b = hexToBytes(hex);
+  const out = new Uint8Array(32);
+  out.set(b, 32 - b.length);
+  return out;
+}
+
+export interface UnsignedCall {
+  to: Hex;
+  data: Hex;
+  value: 0n;
+  /** Human-readable explanation shown to the owner before signing. */
+  description: string;
+}
+
+export function revokeMandateCall(vault: Hex, mandateId: Hex): UnsignedCall {
+  assertHex32(mandateId, "mandateId");
+  return {
+    to: vault,
+    data: (SELECTORS.revokeMandate + mandateId.slice(2)) as Hex,
+    value: 0n,
+    description: "Permanently revoke this agent mandate and bump its keystore epoch and nonce.",
+  };
+}
+
+export function rotateKeystoreRootCall(vault: Hex, mandateId: Hex, newRoot: Hex, newAgent?: Hex): UnsignedCall {
+  assertHex32(mandateId, "mandateId");
+  assertHex32(newRoot, "newRoot");
+  const agent = newAgent ?? "0x" + "00".repeat(20);
+  return {
+    to: vault,
+    data: (SELECTORS.rotateKeystoreRoot +
+      mandateId.slice(2) +
+      newRoot.slice(2) +
+      bytesToHex(word32(agent)).slice(2)) as Hex,
+    value: 0n,
+    description: "Rotate the keystore root: every mandate witness signed before this rotation becomes invalid.",
+  };
+}
+
+/** Local mirror of revokeMandate(): revoked, epoch + 1, nonce + 1. */
+export function applyRevoke(s: KeystoreState): KeystoreState {
+  if (s.revoked) throw new Error("mandate already revoked");
+  return { epoch: s.epoch + 1n, nonce: s.nonce + 1n, root: s.root, revoked: true };
+}
+
+/** Local mirror of rotateKeystoreRoot(): new root, epoch + 1, nonce + 1. */
+export function applyRotation(s: KeystoreState, agent: Hex, salt: Hex): KeystoreState {
+  if (s.revoked) throw new Error("mandate revoked");
+  const epoch = s.epoch + 1n;
+  const nonce = s.nonce + 1n;
+  return { epoch, nonce, root: keystoreRoot(agent, epoch, nonce, salt), revoked: false };
+}
+
+/** True when a witness was produced for the current, non-revoked keystore state. */
+export function witnessIsCurrent(
+  s: KeystoreState,
+  w: { keystoreEpoch: bigint; keystoreNonce: bigint; keystoreRoot: Hex },
+): boolean {
+  return (
+    !s.revoked &&
+    w.keystoreEpoch === s.epoch &&
+    w.keystoreNonce === s.nonce &&
+    w.keystoreRoot.toLowerCase() === s.root.toLowerCase()
+  );
+}

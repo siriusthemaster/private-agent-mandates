@@ -1,0 +1,13 @@
+{
+  "name": "@local/private-agent-mandate-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reference SDK for private policy-bound agent mandates: policy commitments, Merkle proofs, signed mandate witnesses and the keystore kill switch. Vendors the ESM builds of @noble/hashes 1.8.2 and @noble/curves 1.9.8 (MIT) under vendor/, so no package install is needed.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit --typeRoots ../../../.pam-sdk-node_modules/@types && tsc -p tsconfig.test.json --typeRoots ../../../.pam-sdk-node_modules/@types",
+    "test": "node --test test/*.test.ts",
+    "fixtures": "node test/generate-fixtures.ts"
+  }
+}
