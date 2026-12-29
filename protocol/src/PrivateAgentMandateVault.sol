@@ -6,10 +6,12 @@ pragma solidity 0.8.28;
 ///         the vault stores only a `bytes32 policyCommitment`, never plaintext caps or recipient lists.
 ///         A payment executes only when a mandate witness proves all of:
 ///           (a) amount <= per-transaction cap, rolling daily spend + amount <= daily cap, and keystore-epoch spend + amount <= epoch cap,
-///           (b) the recipient stealth meta-address id is in the private Merkle allowlist,
-///           (c) the recipient's association-set (ASP) Proof-of-Innocence membership is under the
-///               current, non-stale ASP root, and that root is the one committed in the policy,
-///           (d) the mandate is active: not revoked, not expired, and the witness is bound to the
+///           (b) the pair (recipient stealth meta-address id, payee address) is a leaf of the private
+///               Merkle allowlist, so the agent cannot choose the payee address,
+///           (c) the recipient's association-set (ASP) Proof-of-Innocence membership is under the ASP
+///               root committed in the policy, and that root was published by the ASP publisher no more
+///               than ASP_ROOT_MAX_AGE ago (a later republish does not invalidate it),
+///           (d) the mandate is active: not revoked, not paused, not expired, and the witness is bound to the
 ///               current keystore epoch and nonce (EIP-8571-style keystore versioning),
 ///           (e) the nullifier has never been used before.
 ///
@@ -24,6 +26,8 @@ pragma solidity 0.8.28;
 ///      Kill switch. `revokeMandate` permanently disables a mandate and bumps its keystore epoch and
 ///      nonce. `rotateKeystoreRoot` bumps epoch and nonce and installs a new keystore root, which
 ///      invalidates every witness signed before the rotation. Both take effect in the block they land.
+///      An optional guardian (set by the owner, independent of the agent) can `pauseMandate`; only the
+///      owner can `unpauseMandate`, which also bumps epoch and nonce so no pre-resume witness revives.
 ///
 ///      Hashing. Every commitment is `keccak256(abi.encode(...))` over 32-byte words with a domain
 ///      tag as the first word, so the TypeScript SDK reproduces each hash byte for byte.
@@ -31,9 +35,10 @@ contract PrivateAgentMandateVault {
     // ------------------------------------------------------------------ domains
     bytes32 public constant POLICY_DOMAIN = keccak256("private-agent-mandate/policy/v1");
     bytes32 public constant SPEND_DOMAIN = keccak256("private-agent-mandate/spend/v1");
-    bytes32 public constant ALLOWLIST_LEAF_DOMAIN = keccak256("private-agent-mandate/allowlist-leaf/v1");
+    bytes32 public constant ALLOWLIST_LEAF_DOMAIN = keccak256("private-agent-mandate/allowlist-leaf/v2");
     bytes32 public constant ASP_LEAF_DOMAIN = keccak256("private-agent-mandate/asp-leaf/v1");
     bytes32 public constant PAYMENT_DOMAIN = keccak256("private-agent-mandate/payment/v1");
+    bytes32 public constant NULLIFIER_DOMAIN = keccak256("private-agent-mandate/nullifier/v1");
     bytes32 public constant MANDATE_ID_DOMAIN = keccak256("private-agent-mandate/id/v1");
 
     uint256 public constant TREE_DEPTH = 16;
@@ -52,6 +57,8 @@ contract PrivateAgentMandateVault {
         uint64 paymentCount;
         bool revoked;
         bool exists;
+        bool paused;
+        address guardian;
     }
 
     /// @notice Opening of the private policy. Never stored.
@@ -107,6 +114,9 @@ contract PrivateAgentMandateVault {
 
     uint256 private _lock = 1;
 
+    /// @notice Publication time of every root the ASP publisher has published (0 = never published).
+    mapping(bytes32 => uint64) public aspRootPublishedAt;
+
     // ------------------------------------------------------------------ events
     event MandateRegistered(
         bytes32 indexed mandateId,
@@ -131,6 +141,9 @@ contract PrivateAgentMandateVault {
     event MandateRevoked(bytes32 indexed mandateId, uint64 keystoreEpoch, uint64 keystoreNonce);
     event KeystoreRootRotated(bytes32 indexed mandateId, bytes32 newKeystoreRoot, uint64 keystoreEpoch, uint64 keystoreNonce);
     event MandateWithdrawn(bytes32 indexed mandateId, address indexed to, uint256 amount);
+    event GuardianSet(bytes32 indexed mandateId, address indexed guardian);
+    event MandatePausedBy(bytes32 indexed mandateId, address indexed by);
+    event MandateUnpaused(bytes32 indexed mandateId, uint64 keystoreEpoch, uint64 keystoreNonce);
 
     // ------------------------------------------------------------------ errors
     error NotOwner();
@@ -160,6 +173,9 @@ contract PrivateAgentMandateVault {
     error TransferFailed();
     error Reentrant();
     error BadParameter();
+    error NotOwnerOrGuardian();
+    error MandatePaused();
+    error NotPaused();
 
     constructor(address aspPublisher, uint256 aspRootMaxAge) {
         if (aspPublisher == address(0) || aspRootMaxAge == 0) revert BadParameter();
@@ -180,12 +196,21 @@ contract PrivateAgentMandateVault {
         if (aspRoot == bytes32(0)) revert BadCommitment();
         currentAspRoot = aspRoot;
         aspRootUpdatedAt = uint64(block.timestamp);
+        aspRootPublishedAt[aspRoot] = uint64(block.timestamp);
         aspRootVersion += 1;
         emit AspRootUpdated(aspRoot, aspRootVersion, uint64(block.timestamp));
     }
 
     function aspRootFresh() public view returns (bool) {
         return currentAspRoot != bytes32(0) && block.timestamp <= uint256(aspRootUpdatedAt) + ASP_ROOT_MAX_AGE;
+    }
+
+    /// @notice True if `aspRoot` was published by the ASP publisher no more than ASP_ROOT_MAX_AGE ago.
+    ///         Every root published within the window is accepted, so a republish (or a burst of them)
+    ///         cannot evict a recent root and halt mandates pinned to it.
+    function aspRootValid(bytes32 aspRoot) public view returns (bool) {
+        uint256 at = aspRootPublishedAt[aspRoot];
+        return aspRoot != bytes32(0) && at != 0 && block.timestamp <= at + ASP_ROOT_MAX_AGE;
     }
 
     // ------------------------------------------------------------------ mandate lifecycle
@@ -216,7 +241,9 @@ contract PrivateAgentMandateVault {
             keystoreNonce: 0,
             paymentCount: 0,
             revoked: false,
-            exists: true
+            exists: true,
+            paused: false,
+            guardian: address(0)
         });
         mandateBalance[mandateId] = msg.value;
         emit MandateRegistered(mandateId, msg.sender, agent, policyCommitment, initialSpendAccumulator, keystoreRoot);
@@ -270,6 +297,44 @@ contract PrivateAgentMandateVault {
         emit KeystoreRootRotated(mandateId, newKeystoreRoot, m.keystoreEpoch, m.keystoreNonce);
     }
 
+    /// @notice Owner sets (or clears with address(0)) a guardian that can only pause the mandate.
+    ///         The guardian should be a key the agent never sees, for example a monitoring service.
+    function setGuardian(bytes32 mandateId, address guardian) external {
+        Mandate storage m = _mandates[mandateId];
+        if (!m.exists) revert UnknownMandate();
+        if (msg.sender != m.owner) revert NotOwner();
+        if (m.revoked) revert MandateIsRevoked();
+        m.guardian = guardian;
+        emit GuardianSet(mandateId, guardian);
+    }
+
+    /// @notice Owner or guardian pauses payments. A single flag write, so it is as cheap as possible
+    ///         to land; it does not remove mempool ordering risk (see README).
+    function pauseMandate(bytes32 mandateId) external {
+        Mandate storage m = _mandates[mandateId];
+        if (!m.exists) revert UnknownMandate();
+        if (msg.sender != m.owner && (msg.sender != m.guardian || m.guardian == address(0))) {
+            revert NotOwnerOrGuardian();
+        }
+        if (m.revoked) revert MandateIsRevoked();
+        m.paused = true;
+        emit MandatePausedBy(mandateId, msg.sender);
+    }
+
+    /// @notice Owner resumes a paused mandate. Bumps epoch and nonce, so every witness signed before
+    ///         the resume is invalid. As with a rotation, the epoch spend budget restarts.
+    function unpauseMandate(bytes32 mandateId) external {
+        Mandate storage m = _mandates[mandateId];
+        if (!m.exists) revert UnknownMandate();
+        if (msg.sender != m.owner) revert NotOwner();
+        if (m.revoked) revert MandateIsRevoked();
+        if (!m.paused) revert NotPaused();
+        m.paused = false;
+        m.keystoreEpoch += 1;
+        m.keystoreNonce += 1;
+        emit MandateUnpaused(mandateId, m.keystoreEpoch, m.keystoreNonce);
+    }
+
     /// @notice Owner withdraws funds from a mandate (full exit after a kill switch, or partial).
     function withdrawMandate(bytes32 mandateId, address payable to, uint256 amount) external nonReentrant {
         Mandate storage m = _mandates[mandateId];
@@ -311,8 +376,10 @@ contract PrivateAgentMandateVault {
         );
     }
 
-    function allowlistLeaf(bytes32 recipientMetaId) public pure returns (bytes32) {
-        return keccak256(abi.encode(ALLOWLIST_LEAF_DOMAIN, recipientMetaId));
+    /// @notice Allowlist leaf over the pair (meta-address id, payee address). Binding the payee here is
+    ///         what stops a rogue agent from naming an allowlisted meta id and paying any address.
+    function allowlistLeaf(bytes32 recipientMetaId, address recipient) public pure returns (bytes32) {
+        return keccak256(abi.encode(ALLOWLIST_LEAF_DOMAIN, recipientMetaId, recipient));
     }
 
     function aspLeaf(bytes32 recipientMetaId) public pure returns (bytes32) {
@@ -320,7 +387,7 @@ contract PrivateAgentMandateVault {
     }
 
     function computeNullifier(bytes32 mandateId, uint64 epoch, bytes32 paymentNonce) public pure returns (bytes32) {
-        return keccak256(abi.encode(PAYMENT_DOMAIN, mandateId, uint256(epoch), paymentNonce));
+        return keccak256(abi.encode(NULLIFIER_DOMAIN, mandateId, uint256(epoch), paymentNonce));
     }
 
     /// @notice Digest the agent signs (EIP-191 personal message wrapping is applied on top).
@@ -379,6 +446,7 @@ contract PrivateAgentMandateVault {
 
         // (d) active, non-revoked, current keystore epoch / nonce / root
         if (m.revoked) revert MandateIsRevoked();
+        if (m.paused) revert MandatePaused();
         if (w.keystoreEpoch != m.keystoreEpoch || w.keystoreNonce != m.keystoreNonce) revert StaleKeystoreEpoch();
         if (w.keystoreRoot != m.keystoreRoot) revert KeystoreRootMismatch();
         if (w.amount == 0) revert ZeroValue();
@@ -403,14 +471,14 @@ contract PrivateAgentMandateVault {
 
         // (b) private allowlist membership
         if (w.allowlistProof.length != TREE_DEPTH) revert BadMerkleProof();
-        if (!verifyMerkle(p.allowlistRoot, allowlistLeaf(w.recipientMetaId), w.allowlistIndex, w.allowlistProof)) {
+        if (!verifyMerkle(p.allowlistRoot, allowlistLeaf(w.recipientMetaId, w.recipient), w.allowlistIndex, w.allowlistProof)) {
             revert RecipientNotAllowed();
         }
 
         // (c) ASP Proof-of-Innocence root validity and membership
-        if (!aspRootFresh() || p.aspRoot != currentAspRoot) revert StaleAspRoot();
+        if (!aspRootValid(p.aspRoot)) revert StaleAspRoot();
         if (w.aspProof.length != TREE_DEPTH) revert BadMerkleProof();
-        if (!verifyMerkle(currentAspRoot, aspLeaf(w.recipientMetaId), w.aspIndex, w.aspProof)) {
+        if (!verifyMerkle(p.aspRoot, aspLeaf(w.recipientMetaId), w.aspIndex, w.aspProof)) {
             revert RecipientNotInnocent();
         }
 
@@ -444,7 +512,7 @@ contract PrivateAgentMandateVault {
         mandateBalance[mandateId] = bal - w.amount;
 
         // interaction
-        // slither-disable-next-line arbitrary-send-eth -- recipient is bound into the digest signed by the mandate agent
+        // slither-disable-next-line arbitrary-send-eth -- recipient is a leaf of the owner-committed allowlist (b)
         (bool ok,) = w.recipient.call{value: w.amount}("");
         if (!ok) revert TransferFailed();
 

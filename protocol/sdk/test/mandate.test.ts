@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { secp256k1 } from "../vendor/curves/secp256k1.js";
-import { bytesToHex, keccakHex, utf8, type Hex } from "../src/bytes.ts";
+import { bytesToHex, hashWords, keccakHex, utf8, type Hex } from "../src/bytes.ts";
 import {
   MerkleTree,
   buildAspTree,
@@ -11,10 +11,13 @@ import {
   metaAddressId,
   usdToWei,
   verifyMerkle,
+  allowlistKey,
   allowlistLeaf,
 } from "../src/policy.ts";
 import {
   type MandateContext,
+  NULLIFIER_DOMAIN,
+  PAYMENT_DOMAIN,
   PolicyRefusal,
   applyPayment,
   buildMandateWitness,
@@ -25,6 +28,8 @@ import {
 import {
   SELECTORS,
   applyRevoke,
+  applyUnpause,
+  pauseMandateCall,
   applyRotation,
   revokeMandateCall,
   rotateKeystoreRootCall,
@@ -38,6 +43,10 @@ const META_B = meta("B");
 const META_EVIL = meta("EVIL");
 const META_TAINTED = meta("TAINTED");
 
+const PAYEE = "0x000000000000000000000000000000000000beef" as Hex;
+const THIEF = "0x0000000000000000000000000000000000007e1f" as Hex;
+const payees = (...metas: string[]) => metas.map((m) => ({ stealthMetaAddress: m, recipient: PAYEE }));
+
 const agentKey = new Uint8Array(32).fill(7);
 const agentAddr = ("0x" + keccakHex(secp256k1.getPublicKey(agentKey, false).slice(1)).slice(26)) as Hex;
 
@@ -49,7 +58,7 @@ function setup(): MandateContext {
       perTxCapUsd: "3200",
       ethUsdPrice: "3200",
       epochCapWei: 4n * 10n ** 18n,
-      allowlistedStealthMetaAddresses: [META_A, META_B, META_TAINTED],
+      allowlist: payees(META_A, META_B, META_TAINTED),
       expiry: NOW + 30n * 86_400n,
       aspRoot: aspTree.root,
     },
@@ -65,8 +74,7 @@ function setup(): MandateContext {
     bundle,
     allowlistTree,
     aspTree,
-    currentAspRoot: aspTree.root,
-    aspRootFresh: true,
+    aspRootValid: true,
     keystore: { epoch: 1n, nonce: 0n, root: keystoreRoot(agentAddr, 1n, 0n, ("0x" + "33".repeat(32)) as Hex), revoked: false },
     spend,
     balance: 10n * 10n ** 18n,
@@ -74,8 +82,8 @@ function setup(): MandateContext {
   };
 }
 
-const req = (m: string, amount: bigint, nonce: string) => ({
-  recipient: "0x000000000000000000000000000000000000beef" as Hex,
+const req = (m: string, amount: bigint, nonce: string, recipient: Hex = PAYEE) => ({
+  recipient,
   recipientMetaId: metaAddressId(m),
   amount,
   paymentNonce: keccakHex(utf8(nonce)),
@@ -96,7 +104,7 @@ test("policy commitment hides caps behind a salt and changes with every field", 
       perTxCapWei: 10n ** 18n,
       dailyCapWei: 25n * 10n ** 17n,
       epochCapWei: 4n * 10n ** 18n,
-      allowlistedStealthMetaAddresses: [META_A, META_B, META_TAINTED],
+      allowlist: payees(META_A, META_B, META_TAINTED),
       expiry: NOW + 30n * 86_400n,
       aspRoot: ctx.aspTree.root,
     },
@@ -108,7 +116,7 @@ test("policy commitment hides caps behind a salt and changes with every field", 
       perTxCapWei: 10n ** 18n,
       dailyCapWei: 25n * 10n ** 17n,
       epochCapWei: 4n * 10n ** 18n,
-      allowlistedStealthMetaAddresses: [META_A, META_B, META_TAINTED],
+      allowlist: payees(META_A, META_B, META_TAINTED),
       expiry: NOW + 30n * 86_400n,
       aspRoot: ctx.aspTree.root,
     },
@@ -119,17 +127,26 @@ test("policy commitment hides caps behind a salt and changes with every field", 
 
 test("policy input validation", () => {
   const asp = buildAspTree([metaAddressId(META_A)]).root;
-  const base = { allowlistedStealthMetaAddresses: [META_A], expiry: 1, aspRoot: asp };
+  const base = { allowlist: payees(META_A), expiry: 1, aspRoot: asp };
   assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n }));
   assert.throws(() => compilePolicy({ ...base, perTxCapWei: 2n, dailyCapWei: 1n }));
   assert.throws(() => compilePolicy({ ...base, perTxCapUsd: "1", dailyCapWei: 1n }));
-  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, allowlistedStealthMetaAddresses: [] }));
-  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, allowlistedStealthMetaAddresses: [META_A, META_A] }));
+  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, allowlist: [] }));
+  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, allowlist: payees(META_A, META_A) }));
   assert.throws(() => metaAddressId("0x1234"));
+  // the same meta-address may be listed with several payees, but not the same pair twice
+  const two = compilePolicy({
+    ...base,
+    perTxCapWei: 1n,
+    dailyCapWei: 1n,
+    allowlist: [...payees(META_A), { stealthMetaAddress: META_A, recipient: THIEF }],
+  });
+  assert.equal(two.allowlistLeaves.length, 2);
+  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, allowlist: [{ stealthMetaAddress: META_A, recipient: "0x12" as Hex }] }));
 });
 
 test("merkle proofs verify for every leaf and fail for a wrong leaf", () => {
-  const leaves = [0, 1, 2, 3, 4].map((i) => allowlistLeaf(keccakHex(utf8("l" + i))));
+  const leaves = [0, 1, 2, 3, 4].map((i) => allowlistLeaf(keccakHex(utf8("l" + i)), PAYEE));
   const tree = new MerkleTree(leaves);
   leaves.forEach((l, i) => assert.ok(verifyMerkle(tree.root, l, i, tree.proof(i))));
   assert.equal(verifyMerkle(tree.root, leaves[1] as Hex, 0, tree.proof(0)), false);
@@ -186,6 +203,28 @@ test("adversarial: unapproved recipient attempt is refused", () => {
   assert.equal(refused(() => buildMandateWitness(ctx, req(META_EVIL, 1n, "x"), agentKey, NOW)), "RECIPIENT_NOT_ALLOWLISTED");
 });
 
+test("adversarial: allowlisted meta id with an unlisted payee address is refused", () => {
+  const ctx = setup();
+  assert.equal(refused(() => buildMandateWitness(ctx, req(META_A, 1n, "x", THIEF), agentKey, NOW)), "RECIPIENT_NOT_ALLOWLISTED");
+  // the leaf binds the payee: the listed pair's proof does not verify for another address
+  const idx = ctx.bundle.allowlistIndex[allowlistKey(metaAddressId(META_A), PAYEE)] as number;
+  assert.ok(verifyMerkle(ctx.bundle.policy.allowlistRoot, allowlistLeaf(metaAddressId(META_A), PAYEE), idx, ctx.allowlistTree.proof(idx)));
+  assert.equal(
+    verifyMerkle(ctx.bundle.policy.allowlistRoot, allowlistLeaf(metaAddressId(META_A), THIEF), idx, ctx.allowlistTree.proof(idx)),
+    false,
+  );
+});
+
+test("paused mandate is refused and resume invalidates earlier witnesses", () => {
+  const ctx = setup();
+  const built = buildMandateWitness(ctx, req(META_A, 1n, "x"), agentKey, NOW);
+  ctx.paused = true;
+  assert.equal(checkPayment(ctx, req(META_A, 1n, "y"), NOW), "MANDATE_PAUSED");
+  ctx.paused = false;
+  ctx.keystore = applyUnpause(ctx.keystore);
+  assert.equal(witnessIsCurrent(ctx.keystore, built.witness), false);
+});
+
 test("adversarial: recipient allowlisted but not in the ASP innocence set is refused", () => {
   const ctx = setup();
   assert.equal(refused(() => buildMandateWitness(ctx, req(META_TAINTED, 1n, "x"), agentKey, NOW)), "RECIPIENT_NOT_INNOCENT");
@@ -219,11 +258,19 @@ test("adversarial: replay attempt is refused", () => {
 
 test("adversarial: stale ASP root attempt is refused", () => {
   const ctx = setup();
-  ctx.aspRootFresh = false;
+  ctx.aspRootValid = false;
   assert.equal(checkPayment(ctx, req(META_A, 1n, "x"), NOW), "STALE_ASP_ROOT");
-  ctx.aspRootFresh = true;
-  ctx.currentAspRoot = buildAspTree([metaAddressId(META_B)]).root;
+  ctx.aspRootValid = true;
+  // a proof tree that is not the policy's ASP tree is refused
+  ctx.aspTree = buildAspTree([metaAddressId(META_B)]);
   assert.equal(refused(() => buildMandateWitness(ctx, req(META_A, 1n, "x"), agentKey, NOW)), "STALE_ASP_ROOT");
+});
+
+test("nullifier uses its own domain, not the payment digest domain", () => {
+  const id = keccakHex(utf8("mandate"));
+  const n = keccakHex(utf8("n"));
+  assert.notEqual(NULLIFIER_DOMAIN, PAYMENT_DOMAIN);
+  assert.equal(computeNullifier(id, 1n, n), hashWords([NULLIFIER_DOMAIN, id, 1n, n]));
 });
 
 test("expired mandate and empty balance are refused", () => {
@@ -245,4 +292,5 @@ test("kill switch calldata uses the vault selectors", () => {
   assert.equal(rot.data.length, 2 + 8 + 64 * 3);
   assert.ok(rot.data.endsWith("00".repeat(32)));
   assert.equal(r.value, 0n);
+  assert.equal(pauseMandateCall(vault, id).data, SELECTORS.pauseMandate + id.slice(2));
 });

@@ -18,20 +18,26 @@ has an instant keystore kill switch.
 | `spendAccumulator` | Commitment to `(epoch, day, spentToday, spentEpoch, salt)`, the epoch spend accumulator. |
 | `keystoreRoot`, `keystoreEpoch`, `keystoreNonce` | EIP-8571-style keystore versioning used by the kill switch. |
 | `revoked` | Permanent kill flag. |
-| `currentAspRoot`, `aspRootUpdatedAt` | Current ASP Proof-of-Innocence root and its publication time. |
+| `paused`, `guardian` | Pause flag, and an optional owner-chosen guardian key that can only pause. |
+| `currentAspRoot`, `aspRootUpdatedAt` | Latest ASP Proof-of-Innocence root and its publication time. |
+| `aspRootPublishedAt[root]` | Publication time of every root the ASP publisher has published. |
 
 `executeMandatePayment(mandateId, witness)` succeeds only if all of these hold:
 
 - **(a) Caps.** `amount <= perTxCap`, `spentToday + amount <= dailyCap` (rolling UTC day), and
   `spentEpoch + amount <= epochCap` (cumulative since the last keystore rotation). The witness opens the
   stored accumulator; a tampered opening fails the commitment check.
-- **(b) Private allowlist.** The recipient stealth meta-address id is a leaf of the depth-16 Merkle tree
-  whose root is inside the policy commitment.
-- **(c) ASP Proof-of-Innocence.** The policy's `aspRoot` equals the current ASP root, the root is not older
-  than `ASP_ROOT_MAX_AGE`, and the recipient meta-address id is a leaf of that ASP tree.
-- **(d) Active keystore epoch.** The mandate is not revoked, not expired, and the witness carries the
-  current `keystoreEpoch`, `keystoreNonce` and `keystoreRoot`.
-- **(e) Replay protection.** `nullifier = keccak256(domain, mandateId, epoch, paymentNonce)` must be unused.
+- **(b) Private allowlist.** The pair (recipient stealth meta-address id, payee address) is a leaf
+  `keccak256(abi.encode(domain, metaId, recipient))` of the depth-16 Merkle tree whose root is inside the
+  policy commitment. The payee address is checked on chain, so the agent cannot choose it.
+- **(c) ASP Proof-of-Innocence.** The policy's `aspRoot` was published by the ASP publisher no more than
+  `ASP_ROOT_MAX_AGE` ago (`aspRootValid`), and the recipient meta-address id is a leaf of that ASP tree.
+  A later republish does not invalidate a recent root, so a routine republish (or a burst of them) does
+  not halt mandates; every root still expires `ASP_ROOT_MAX_AGE` after its own publication.
+- **(d) Active keystore epoch.** The mandate is not revoked, not paused, not expired, and the witness
+  carries the current `keystoreEpoch`, `keystoreNonce` and `keystoreRoot`.
+- **(e) Replay protection.** `nullifier = keccak256(nullifierDomain, mandateId, epoch, paymentNonce)` must
+  be unused. The nullifier domain is separate from the payment digest domain.
 
 The agent signs (EIP-191 personal message) a digest binding chain id, vault, mandate id, recipient stealth
 address, recipient meta-address id, amount, nullifier, next accumulator, epoch, nonce and keystore root.
@@ -42,15 +48,21 @@ A relayer can submit the witness but cannot redirect or alter it.
 agent key), which invalidates every witness signed earlier. Both take effect in the block they land.
 The owner can withdraw the remaining mandate balance at any time.
 
+**Guardian pause.** `setGuardian(mandateId, guardian)` lets the owner name a key the agent never holds
+(for example a monitoring service). `pauseMandate` (owner or guardian) blocks payments. Only the owner
+can `unpauseMandate`, which also bumps epoch and nonce, so no witness signed before the resume becomes
+valid again (as with a rotation, the epoch spend budget restarts). The guardian cannot resume, withdraw,
+revoke, rotate or change the policy.
+
 ## SDK (`sdk/`)
 
 - `src/policy.ts`: compiles a human-readable policy (daily and per-tx caps in ETH or USD with a locally
-  supplied ETH/USD price, allowlisted stealth meta-addresses, expiry, ASP root) into the private
-  commitment, and builds depth-16 Merkle trees and proofs.
+  supplied ETH/USD price, allowlisted payees as (stealth meta-address, payee address) pairs, expiry, ASP
+  root) into the private commitment, and builds depth-16 Merkle trees and proofs.
 - `src/mandateProver.ts`: local policy check (`checkPayment`) and signed mandate witness builder
   (`buildMandateWitness`). A prompt-injected request that breaks the policy is refused before signing.
-- `src/killSwitch.ts`: unsigned calldata for `revokeMandate` and `rotateKeystoreRoot`, plus local mirrors
-  of the epoch/nonce transitions.
+- `src/killSwitch.ts`: unsigned calldata for `revokeMandate`, `rotateKeystoreRoot`, `setGuardian`,
+  `pauseMandate` and `unpauseMandate`, plus local mirrors of the epoch/nonce transitions.
 - `vendor/`: ESM builds of @noble/hashes 1.8.2 and @noble/curves 1.9.8 (MIT), with package imports
   rewritten to relative paths, so the SDK runs with plain Node and no install.
 
@@ -73,10 +85,11 @@ slither . --fail-high
 ```
 
 Adversarial cases covered on-chain and in the SDK: prompt-injected over-cap attempt (per-tx, daily and
-epoch), tampered policy or spend opening, unapproved recipient, recipient redirect after signing,
-revoked mandate, rotated keystore epoch, replay (exact and refreshed), stale ASP root (by age and by
-republish), recipient removed from the ASP set, expired policy, rogue signer, malleable signature,
-cross-chain replay.
+epoch), tampered policy or spend opening, unapproved recipient, allowlisted meta id with an unlisted
+payee address, recipient redirect after signing, revoked mandate, paused mandate, rotated keystore epoch,
+replay (exact and refreshed), stale ASP root (by age; a republish no longer halts a recent root),
+unpublished ASP root, recipient removed from the ASP set, expired policy, rogue signer, malleable
+signature, cross-chain replay.
 
 Stateful invariants (`test/invariants/MandateInvariant.t.sol`): vault balance conservation, cumulative
 epoch and daily spend never exceed the caps, a revoked mandate never executes, a nullifier is never reused.
@@ -85,23 +98,28 @@ epoch and daily spend never exceed the caps, a revoked mandate never executes, a
 
 | Function | Gas |
 | --- | --- |
-| `registerMandate` | 203,986 |
-| `executeMandatePayment` (first payment of a mandate) | 236,409 |
-| `executeMandatePayment` (later payment) | 196,841 |
-| `rotateKeystoreRoot` | 45,283 |
-| `revokeMandate` | 32,805 |
+| `registerMandate` | 206,668 |
+| `executeMandatePayment` (first payment of a mandate) | 236,954 |
+| `executeMandatePayment` (later payment) | 197,380 |
+| `rotateKeystoreRoot` | 45,328 |
+| `pauseMandate` (guardian) | 33,794 |
+| `revokeMandate` | 32,817 |
 
 ## Threat model
 
 - **Prompt injection / rogue agent.** The agent key can sign anything, but the vault enforces caps,
   allowlist, innocence and expiry on every payment. The worst case for a compromised agent is spending up
-  to the daily cap per day and the epoch cap per keystore epoch, only to allowlisted, innocent recipients.
+  to the daily cap per day and the epoch cap per keystore epoch, only to payee addresses the owner listed
+  in the allowlist next to an innocent meta-address id.
 - **Leaked agent key.** The owner calls `rotateKeystoreRoot` with a new agent key, or `revokeMandate`.
   Pending witnesses from the old epoch stop working immediately.
 - **Malicious relayer.** Cannot change recipient, amount, or replay; all are bound by the agent signature
   and the nullifier.
-- **Stale compliance data.** Payments stop when the ASP root is older than the configured max age or has
-  been replaced, until the owner recommits a policy bound to the new root.
+- **Stale compliance data.** Payments stop when the policy's ASP root is older than the configured max
+  age, until the owner recommits a policy bound to a newer root. A republish alone does not stop them, so
+  the ASP publisher cannot halt every mandate at once; it can only stop publishing, which takes effect
+  after `ASP_ROOT_MAX_AGE`. The flip side: a recipient the ASP removes stays payable under an older root
+  until that root ages out, so deployments that need fast removal choose a short `ASP_ROOT_MAX_AGE`.
 
 ## What proofs and tests do not cover
 
@@ -109,14 +127,18 @@ epoch and daily spend never exceed the caps, a revoked mandate never executes, a
   Caps, the recipient meta-address id and running spend are visible in transaction data (not in storage
   or getters). Hiding them needs a zero-knowledge proof of the same statement; no ZK circuit or verifier
   is included here.
-- **Stealth derivation.** The vault checks allowlist membership of `recipientMetaId` but does not verify
-  that `recipient` is a stealth address derived from that meta-address. The agent's signature binds both,
-  so this is a policy-authoring responsibility.
+- **Stealth derivation.** The vault checks that the (meta-address id, payee address) pair is in the
+  allowlist, so the payee is fixed by the owner. It does not verify that the payee is a stealth address
+  derived from that meta-address; for one-time stealth payees the owner derives the addresses and lists
+  each one. Proving the derivation (one-time public key, view tag) inside the ZK statement is future work.
 - **ASP correctness.** The vault trusts the ASP publisher to publish correct innocence roots. It checks
   freshness and membership only.
 - **Owner key.** Whoever holds the owner key can change the policy commitment, rotate, revoke and withdraw.
 - **Timing.** Daily windows use `block.timestamp` UTC days; validators can skew timestamps slightly.
-- **Front-running the kill switch.** A payment included before the revoke/rotate transaction still executes.
+- **Front-running the kill switch.** A payment included before the revoke, rotate or pause transaction
+  still executes. No on-chain change removes this ordering risk. Mitigations: send kill-switch and pause
+  transactions through a private relay, keep `perTxCap` and `dailyCap` small, and set a guardian key that
+  can react without the owner key (a pause costs about the same gas as a revoke, measured above).
 - **Audits and formal proofs.** No external audit, no Halmos run, no deployment. Tests are unit, fuzz,
   invariant and cross-language parity tests on the Foundry EVM.
 - **Native ETH only.** ERC-20 and HTTP 402 settlement adapters are not part of this build.

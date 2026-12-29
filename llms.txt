@@ -1,6 +1,6 @@
 # private-agent-mandates
 
-Commitment-backed spending mandates for autonomous AI agents with private depth-16 recipient allowlists, fresh ASP Proof of Innocence checks, and 1-block EIP-8571-style keystore kill-switches.
+Commitment-backed spending mandates for autonomous AI agents with depth-16 allowlists over (stealth meta-address id, payee address) pairs, ASP Proof of Innocence checks against roots published within the freshness window, EIP-8571-style keystore epoch kill-switches, and an optional guardian pause.
 
 ## Commands
 

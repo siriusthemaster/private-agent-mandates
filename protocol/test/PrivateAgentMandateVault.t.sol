@@ -74,8 +74,10 @@ contract MandateFixture is Test, TreeLib {
         vault = new V(asp, 1 days);
         expiry = uint64(block.timestamp + 30 days);
 
-        allowLeaves.push(vault.allowlistLeaf(META_A));
-        allowLeaves.push(vault.allowlistLeaf(META_B));
+        // allowlist leaves bind (meta id, payee address); META_B is listed with two payees
+        allowLeaves.push(vault.allowlistLeaf(META_A, recipient));
+        allowLeaves.push(vault.allowlistLeaf(META_B, recipient2));
+        allowLeaves.push(vault.allowlistLeaf(META_B, recipient));
         aspLeaves.push(vault.aspLeaf(META_A));
         aspLeaves.push(vault.aspLeaf(META_B));
         aspLeaves.push(vault.aspLeaf(META_EVIL)); // innocent but not allowlisted
@@ -127,19 +129,31 @@ contract MandateFixture is Test, TreeLib {
         }
     }
 
-    /// @dev Builds a valid witness for the current local spend state.
+    /// @dev Index of the (metaId, to) allowlist leaf, or `fallbackIndex` when the pair is not listed
+    ///      (the proof for that index then belongs to another leaf, so the vault rejects it).
+    function _allowIndex(bytes32 metaId, address to, uint256 fallbackIndex) internal view returns (uint256) {
+        bytes32 leaf = vault.allowlistLeaf(metaId, to);
+        for (uint256 i = 0; i < allowLeaves.length; i++) {
+            if (allowLeaves[i] == leaf) return i;
+        }
+        return fallbackIndex;
+    }
+
+    /// @dev Builds a valid witness for the current local spend state. `metaIndex` is the ASP index of
+    ///      `metaId`; the allowlist index is looked up from the (metaId, to) pair.
     function _witness(bytes32 metaId, uint256 metaIndex, address payable to, uint256 amount, bytes32 nonce)
         internal
         returns (V.PaymentWitness memory w)
     {
         _syncLocal();
+        uint256 allowIndex = _allowIndex(metaId, to, metaIndex);
         V.Mandate memory m = vault.getMandate(mandateId);
         w.policy = _policy(policySalt);
         w.previousSpend = V.SpendOpening(local.epoch, local.day, local.spentToday, local.spentEpoch, local.salt);
         w.nextSpendSalt = keccak256(abi.encode("next", nonce));
         w.recipientMetaId = metaId;
-        w.allowlistProof = metaIndex < allowLeaves.length ? proof(allowLeaves, metaIndex) : proof(allowLeaves, 0);
-        w.allowlistIndex = metaIndex;
+        w.allowlistProof = allowIndex < allowLeaves.length ? proof(allowLeaves, allowIndex) : proof(allowLeaves, 0);
+        w.allowlistIndex = allowIndex;
         w.aspProof = proof(aspLeaves, metaIndex);
         w.aspIndex = metaIndex;
         w.recipient = to;
@@ -294,7 +308,16 @@ contract MandateVaultTest is MandateFixture {
 
     function test_adversarial_recipientRedirectAfterSigning() public {
         V.PaymentWitness memory w = _witness(META_A, 0, recipient, 0.5 ether, "n1");
-        w.recipient = payable(address(0xBAD)); // relayer tries to redirect
+        w.recipient = payable(address(0xBAD)); // relayer tries to redirect to an unlisted address
+        vm.expectRevert(V.RecipientNotAllowed.selector);
+        vault.executeMandatePayment(mandateId, w);
+        // redirect to another listed payee of the same meta id, with a valid proof for it:
+        // the agent signature still binds the recipient
+        w = _witness(META_B, 1, recipient2, 0.5 ether, "n2");
+        V.PaymentWitness memory other = _witness(META_B, 1, recipient, 0.5 ether, "n2");
+        w.recipient = recipient;
+        w.allowlistIndex = other.allowlistIndex;
+        w.allowlistProof = other.allowlistProof;
         vm.expectRevert(V.BadAgentSignature.selector);
         vault.executeMandatePayment(mandateId, w);
     }
@@ -388,15 +411,30 @@ contract MandateVaultTest is MandateFixture {
         vault.executeMandatePayment(mandateId, w);
     }
 
+    /// @dev A republish no longer invalidates the pinned root at once; the pinned root
+    ///      stays valid until ASP_ROOT_MAX_AGE after its own publication, then it is stale.
     function test_adversarial_staleAspRootAfterRepublish() public {
-        V.PaymentWitness memory w = _witness(META_A, 0, recipient, 0.5 ether, "n1");
+        uint256 published = block.timestamp;
         // ASP republishes a root that excludes META_A
         bytes32[] memory newAsp = new bytes32[](1);
         newAsp[0] = vault.aspLeaf(META_B);
+        vm.warp(published + 12 hours);
         vm.prank(asp);
         vault.setAspRoot(root(newAsp));
+        V.PaymentWitness memory w1 = _witness(META_A, 0, recipient, 0.5 ether, "n1");
+        w1.policy.aspRoot = root(aspLeaves);
+        w1.agentSignature = _sign(AGENT_PK, mandateId, w1);
+        _exec(w1);
+        // past the pinned root's max age it is stale, although the current root is still fresh
+        vm.warp(published + 1 days + 1);
+        assertTrue(vault.aspRootFresh());
+        assertFalse(vault.aspRootValid(root(aspLeaves)));
+        V.PaymentWitness memory w = _witness(META_A, 0, recipient, 0.5 ether, "n2");
+        w.policy.aspRoot = root(aspLeaves); // the root the stored policy is pinned to
+        w.agentSignature = _sign(AGENT_PK, mandateId, w);
         vm.expectRevert(V.StaleAspRoot.selector);
         vault.executeMandatePayment(mandateId, w);
+        assertEq(recipient.balance, 0.5 ether);
     }
 
     function test_aspRootUpdateOnlyPublisher() public {
@@ -529,6 +567,10 @@ contract MandateVaultTest is MandateFixture {
 
     function test_recipientRejectsEth() public {
         Rejector rej = new Rejector();
+        allowLeaves.push(vault.allowlistLeaf(META_A, address(rej)));
+        bytes32 pc = vault.hashPolicy(_policy(policySalt));
+        vm.prank(owner);
+        vault.updatePolicyCommitment(mandateId, pc);
         V.PaymentWitness memory w = _witness(META_A, 0, payable(address(rej)), 0.5 ether, "n1");
         vm.expectRevert(V.TransferFailed.selector);
         vault.executeMandatePayment(mandateId, w);

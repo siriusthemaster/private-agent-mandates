@@ -2,6 +2,7 @@
 // Pure local computation: no network, storage or clipboard access.
 import {
   type Hex,
+  assertAddress,
   assertHex32,
   concat,
   domain,
@@ -15,7 +16,7 @@ import {
 export const TREE_DEPTH = 16;
 export const POLICY_DOMAIN = domain("private-agent-mandate/policy/v1");
 export const SPEND_DOMAIN = domain("private-agent-mandate/spend/v1");
-export const ALLOWLIST_LEAF_DOMAIN = domain("private-agent-mandate/allowlist-leaf/v1");
+export const ALLOWLIST_LEAF_DOMAIN = domain("private-agent-mandate/allowlist-leaf/v2");
 export const ASP_LEAF_DOMAIN = domain("private-agent-mandate/asp-leaf/v1");
 export const KEYSTORE_ROOT_DOMAIN = domain("private-agent-mandate/keystore-root/v1");
 export const DAY_SECONDS = 86_400n;
@@ -32,12 +33,22 @@ export interface AgentPolicyInput {
   epochCapWei?: bigint;
   /** ETH price in USD used only locally to convert USD caps, e.g. "3200.50". */
   ethUsdPrice?: string;
-  /** Allowlisted recipient stealth meta-addresses (hex, e.g. ERC-5564 st:eth:0x... or raw 66-byte form). */
-  allowlistedStealthMetaAddresses: string[];
+  /**
+   * Allowlisted payees. Each entry pairs a recipient stealth meta-address (hex, e.g. ERC-5564
+   * st:eth:0x... or raw 66-byte form) with the exact payee address the vault may pay for it. The vault
+   * checks the pair, so the agent cannot pick the payee address. For stealth payments, list each
+   * stealth address the owner derived for that meta-address (one entry per address).
+   */
+  allowlist: AllowlistEntry[];
   /** Unix seconds. */
   expiry: number | bigint;
   /** ASP Proof-of-Innocence root the policy is bound to. */
   aspRoot: Hex;
+}
+
+export interface AllowlistEntry {
+  stealthMetaAddress: string;
+  recipient: Hex;
 }
 
 export interface CompiledPolicy {
@@ -53,7 +64,7 @@ export interface CompiledPolicy {
 export interface CompiledPolicyBundle {
   policy: CompiledPolicy;
   policyCommitment: Hex;
-  /** meta-address id -> index in the allowlist tree */
+  /** allowlistKey(meta-address id, payee) -> index in the allowlist tree */
   allowlistIndex: Record<string, number>;
   allowlistLeaves: Hex[];
 }
@@ -166,8 +177,14 @@ export function verifyMerkle(root: Hex, leaf: Hex, index: number, proof: Hex[]):
   return ("0x" + Array.from(computed, (x) => x.toString(16).padStart(2, "0")).join("")) === root.toLowerCase();
 }
 
-export function allowlistLeaf(metaId: Hex): Hex {
-  return hashWords([ALLOWLIST_LEAF_DOMAIN, metaId]);
+export function allowlistLeaf(metaId: Hex, recipient: Hex): Hex {
+  assertAddress(recipient, "recipient");
+  return hashWords([ALLOWLIST_LEAF_DOMAIN, metaId, recipient]);
+}
+
+/** Lookup key for CompiledPolicyBundle.allowlistIndex. */
+export function allowlistKey(metaId: Hex, recipient: Hex): string {
+  return metaId.toLowerCase() + ":" + recipient.toLowerCase();
 }
 
 export function aspLeaf(metaId: Hex): Hex {
@@ -203,15 +220,18 @@ export function compilePolicy(input: AgentPolicyInput, salt: Hex = randomSalt())
   const epochCap = input.epochCapWei ?? (1n << 128n) - 1n;
   if (perTxCap === 0n || dailyCap === 0n) throw new Error("caps must be positive");
   if (perTxCap > dailyCap) throw new Error("per-tx cap exceeds daily cap");
-  if (input.allowlistedStealthMetaAddresses.length === 0) throw new Error("allowlist is empty");
-  const ids = input.allowlistedStealthMetaAddresses.map(metaAddressId);
-  const unique = new Set(ids.map((x) => x.toLowerCase()));
-  if (unique.size !== ids.length) throw new Error("duplicate allowlist entry");
-  const leaves = ids.map(allowlistLeaf);
+  if (input.allowlist.length === 0) throw new Error("allowlist is empty");
+  const pairs = input.allowlist.map((e) => {
+    assertAddress(e.recipient, "allowlist recipient");
+    return { id: metaAddressId(e.stealthMetaAddress), recipient: e.recipient };
+  });
+  const keys = pairs.map((x) => allowlistKey(x.id, x.recipient));
+  if (new Set(keys).size !== keys.length) throw new Error("duplicate allowlist entry");
+  const leaves = pairs.map((x) => allowlistLeaf(x.id, x.recipient));
   const tree = new MerkleTree(leaves);
   const allowlistIndex: Record<string, number> = {};
-  ids.forEach((id, i) => {
-    allowlistIndex[id.toLowerCase()] = i;
+  keys.forEach((k, i) => {
+    allowlistIndex[k] = i;
   });
   const policy: CompiledPolicy = {
     perTxCap,

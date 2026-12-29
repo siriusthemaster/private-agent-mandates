@@ -43,6 +43,13 @@ contract GasBenchmarkTest is MandateFixture {
         uint256 rotateGas = g3 - gasleft();
 
         vm.prank(owner);
+        vault.setGuardian(mandateId, address(0x6A4D));
+        vm.prank(address(0x6A4D));
+        uint256 g5 = gasleft();
+        vault.pauseMandate(mandateId);
+        uint256 pauseGas = g5 - gasleft();
+
+        vm.prank(owner);
         uint256 g4 = gasleft();
         vault.revokeMandate(mandateId);
         uint256 revokeGas = g4 - gasleft();
@@ -51,6 +58,7 @@ contract GasBenchmarkTest is MandateFixture {
         emit log_named_uint("executeMandatePayment (first payment, cold nullifier)", executeColdGas);
         emit log_named_uint("executeMandatePayment (second payment)", executeWarmGas);
         emit log_named_uint("rotateKeystoreRoot", rotateGas);
+        emit log_named_uint("pauseMandate (guardian)", pauseGas);
         emit log_named_uint("revokeMandate", revokeGas);
     }
 }

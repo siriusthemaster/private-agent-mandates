@@ -70,7 +70,10 @@ test("policy compilation, witness building and kill-switch calldata make 0 outbo
       dailyCapUsd: "8000",
       perTxCapUsd: "3200",
       ethUsdPrice: "3200",
-      allowlistedStealthMetaAddresses: [meta("A"), meta("B")],
+      allowlist: [
+        { stealthMetaAddress: meta("A"), recipient: "0x000000000000000000000000000000000000beef" },
+        { stealthMetaAddress: meta("B"), recipient: "0x000000000000000000000000000000000000cafe" },
+      ],
       expiry: NOW + 86_400n,
       aspRoot: aspTree.root,
     });
@@ -81,8 +84,7 @@ test("policy compilation, witness building and kill-switch calldata make 0 outbo
       bundle,
       allowlistTree: new MerkleTree(bundle.allowlistLeaves),
       aspTree,
-      currentAspRoot: aspTree.root,
-      aspRootFresh: true,
+      aspRootValid: true,
       keystore: { epoch: 1n, nonce: 0n, root: keystoreRoot(agentAddr, 1n, 0n, keccakHex(utf8("s"))), revoked: false },
       spend: { epoch: 1n, day: NOW / 86_400n, spentToday: 0n, spentEpoch: 0n, salt: keccakHex(utf8("z")) },
       balance: 10n ** 18n,

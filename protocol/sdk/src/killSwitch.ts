@@ -13,6 +13,9 @@ export const SELECTORS = {
   revokeMandate: selector("revokeMandate(bytes32)"),
   rotateKeystoreRoot: selector("rotateKeystoreRoot(bytes32,bytes32,address)"),
   withdrawMandate: selector("withdrawMandate(bytes32,address,uint256)"),
+  setGuardian: selector("setGuardian(bytes32,address)"),
+  pauseMandate: selector("pauseMandate(bytes32)"),
+  unpauseMandate: selector("unpauseMandate(bytes32)"),
 } as const;
 
 function word32(hex: string): Uint8Array {
@@ -53,6 +56,45 @@ export function rotateKeystoreRootCall(vault: Hex, mandateId: Hex, newRoot: Hex,
     value: 0n,
     description: "Rotate the keystore root: every mandate witness signed before this rotation becomes invalid.",
   };
+}
+
+/** Owner call: set (or clear with the zero address) the guardian that may only pause the mandate. */
+export function setGuardianCall(vault: Hex, mandateId: Hex, guardian: Hex): UnsignedCall {
+  assertHex32(mandateId, "mandateId");
+  return {
+    to: vault,
+    data: (SELECTORS.setGuardian + mandateId.slice(2) + bytesToHex(word32(guardian)).slice(2)) as Hex,
+    value: 0n,
+    description: "Set the guardian key that can pause this mandate. It cannot resume, withdraw or revoke.",
+  };
+}
+
+/** Owner or guardian call: pause payments. */
+export function pauseMandateCall(vault: Hex, mandateId: Hex): UnsignedCall {
+  assertHex32(mandateId, "mandateId");
+  return {
+    to: vault,
+    data: (SELECTORS.pauseMandate + mandateId.slice(2)) as Hex,
+    value: 0n,
+    description: "Pause this agent mandate. Only the owner can resume it.",
+  };
+}
+
+/** Owner call: resume a paused mandate; bumps epoch and nonce so earlier witnesses stay invalid. */
+export function unpauseMandateCall(vault: Hex, mandateId: Hex): UnsignedCall {
+  assertHex32(mandateId, "mandateId");
+  return {
+    to: vault,
+    data: (SELECTORS.unpauseMandate + mandateId.slice(2)) as Hex,
+    value: 0n,
+    description: "Resume this mandate. Every witness signed before the resume becomes invalid.",
+  };
+}
+
+/** Local mirror of unpauseMandate(): epoch + 1, nonce + 1, same root. */
+export function applyUnpause(s: KeystoreState): KeystoreState {
+  if (s.revoked) throw new Error("mandate revoked");
+  return { epoch: s.epoch + 1n, nonce: s.nonce + 1n, root: s.root, revoked: false };
 }
 
 /** Local mirror of revokeMandate(): revoked, epoch + 1, nonce + 1. */

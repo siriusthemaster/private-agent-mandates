@@ -19,6 +19,7 @@ import {
   type SpendState,
   DAY_SECONDS,
   MerkleTree,
+  allowlistKey,
   allowlistLeaf,
   aspLeaf,
   hashPolicy,
@@ -27,6 +28,7 @@ import {
 } from "./policy.ts";
 
 export const PAYMENT_DOMAIN = domain("private-agent-mandate/payment/v1");
+export const NULLIFIER_DOMAIN = domain("private-agent-mandate/nullifier/v1");
 
 export interface KeystoreState {
   epoch: bigint;
@@ -42,9 +44,14 @@ export interface MandateContext {
   bundle: CompiledPolicyBundle;
   allowlistTree: MerkleTree;
   aspTree: MerkleTree;
-  /** Current ASP root as read from the vault, and whether it is fresh. */
-  currentAspRoot: Hex;
-  aspRootFresh: boolean;
+  /**
+   * Whether the vault accepts the policy's ASP root, as read from `aspRootValid(policy.aspRoot)`:
+   * published by the ASP publisher no more than ASP_ROOT_MAX_AGE ago. A later republish does not
+   * invalidate it.
+   */
+  aspRootValid: boolean;
+  /** True while the mandate is paused by the owner or guardian. */
+  paused?: boolean;
   keystore: KeystoreState;
   spend: SpendState;
   balance: bigint;
@@ -78,6 +85,7 @@ export interface PaymentWitness {
 
 export type RefusalReason =
   | "MANDATE_REVOKED"
+  | "MANDATE_PAUSED"
   | "MANDATE_EXPIRED"
   | "ZERO_AMOUNT"
   | "OVER_PER_TX_CAP"
@@ -90,7 +98,7 @@ export type RefusalReason =
   | "INSUFFICIENT_BALANCE";
 
 export function computeNullifier(mandateId: Hex, epoch: bigint, paymentNonce: Hex): Hex {
-  return hashWords([PAYMENT_DOMAIN, mandateId, epoch, paymentNonce]);
+  return hashWords([NULLIFIER_DOMAIN, mandateId, epoch, paymentNonce]);
 }
 
 export function nextSpend(ctx: MandateContext, amount: bigint, now: bigint, salt: Hex): SpendState {
@@ -105,6 +113,7 @@ export function nextSpend(ctx: MandateContext, amount: bigint, now: bigint, salt
 export function checkPayment(ctx: MandateContext, req: PaymentRequest, now: bigint): RefusalReason | null {
   const p = ctx.bundle.policy;
   if (ctx.keystore.revoked) return "MANDATE_REVOKED";
+  if (ctx.paused === true) return "MANDATE_PAUSED";
   if (now > p.expiry) return "MANDATE_EXPIRED";
   if (req.amount === 0n) return "ZERO_AMOUNT";
   if (req.amount > p.perTxCap) return "OVER_PER_TX_CAP";
@@ -113,12 +122,13 @@ export function checkPayment(ctx: MandateContext, req: PaymentRequest, now: bigi
   const spentEpoch = ctx.spend.epoch === ctx.keystore.epoch ? ctx.spend.spentEpoch : 0n;
   if (spentToday + req.amount > p.dailyCap) return "OVER_DAILY_CAP";
   if (spentEpoch + req.amount > p.epochCap) return "OVER_EPOCH_CAP";
-  const idx = ctx.bundle.allowlistIndex[req.recipientMetaId.toLowerCase()];
+  const idx = ctx.bundle.allowlistIndex[allowlistKey(req.recipientMetaId, req.recipient)];
   if (idx === undefined) return "RECIPIENT_NOT_ALLOWLISTED";
-  if (!verifyMerkle(p.allowlistRoot, allowlistLeaf(req.recipientMetaId), idx, ctx.allowlistTree.proof(idx))) {
+  const leaf = allowlistLeaf(req.recipientMetaId, req.recipient);
+  if (!verifyMerkle(p.allowlistRoot, leaf, idx, ctx.allowlistTree.proof(idx))) {
     return "RECIPIENT_NOT_ALLOWLISTED";
   }
-  if (!ctx.aspRootFresh || ctx.currentAspRoot.toLowerCase() !== p.aspRoot.toLowerCase()) return "STALE_ASP_ROOT";
+  if (!ctx.aspRootValid || ctx.aspTree.root.toLowerCase() !== p.aspRoot.toLowerCase()) return "STALE_ASP_ROOT";
   const aspIdx = ctx.aspTree.leaves.findIndex((l) => l.toLowerCase() === aspLeaf(req.recipientMetaId).toLowerCase());
   if (aspIdx < 0) return "RECIPIENT_NOT_INNOCENT";
   const nullifier = computeNullifier(ctx.mandateId, ctx.keystore.epoch, req.paymentNonce);
@@ -198,7 +208,7 @@ export function buildMandateWitness(
   assertHex32(req.paymentNonce, "paymentNonce");
   const refusal = checkPayment(ctx, req, now);
   if (refusal !== null) throw new PolicyRefusal(refusal);
-  const allowIdx = ctx.bundle.allowlistIndex[req.recipientMetaId.toLowerCase()] as number;
+  const allowIdx = ctx.bundle.allowlistIndex[allowlistKey(req.recipientMetaId, req.recipient)] as number;
   const aspIdx = ctx.aspTree.leaves.findIndex((l) => l.toLowerCase() === aspLeaf(req.recipientMetaId).toLowerCase());
   const ns = nextSpend(ctx, req.amount, now, nextSpendSalt);
   const nextAcc = hashSpend(ctx.mandateId, ns);

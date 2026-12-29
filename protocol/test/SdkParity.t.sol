@@ -56,8 +56,10 @@ contract SdkParityTest is Test {
         uint256 ai = vm.parseJsonUint(json, ".allowlistIndex");
         uint256 si = vm.parseJsonUint(json, ".aspIndex");
         assertEq(ai, 1);
-        assertTrue(vault.verifyMerkle(_b32("allowlistRoot"), vault.allowlistLeaf(ids[ai]), ai, _arr("allowlistProof")));
+        assertTrue(vault.verifyMerkle(_b32("allowlistRoot"), vault.allowlistLeaf(ids[ai], vm.parseJsonAddress(json, ".recipient")), ai, _arr("allowlistProof")));
         assertTrue(vault.verifyMerkle(_b32("aspRoot"), vault.aspLeaf(ids[si]), si, _arr("aspProof")));
+        // the payee is part of the leaf: the same proof does not verify for another address
+        assertFalse(vault.verifyMerkle(_b32("allowlistRoot"), vault.allowlistLeaf(ids[ai], address(0x7E1F)), ai, _arr("allowlistProof")));
     }
 
     function test_sdkNullifierMatches() public view {

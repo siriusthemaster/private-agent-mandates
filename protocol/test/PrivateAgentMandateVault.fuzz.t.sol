@@ -57,6 +57,31 @@ contract MandateVaultFuzzTest is MandateFixture {
         assertEq(vault.mandateBalance(mandateId), 10 ether);
     }
 
+    /// @dev For an allowlisted meta id, any payee not paired with it in the allowlist reverts.
+    function testFuzz_unlistedPayeeAlwaysReverts(address to, bool useB) public {
+        vm.assume(to != address(0) && to != recipient && (useB ? to != recipient2 : true));
+        V.PaymentWitness memory w = useB
+            ? _witness(META_B, 1, payable(to), 0.1 ether, "x")
+            : _witness(META_A, 0, payable(to), 0.1 ether, "x");
+        vm.expectRevert(V.RecipientNotAllowed.selector);
+        vault.executeMandatePayment(mandateId, w);
+        assertEq(vault.mandateBalance(mandateId), 10 ether);
+    }
+
+    /// @dev A paused mandate never executes, whatever the amount or nonce.
+    function testFuzz_pausedMandateNeverExecutes(uint256 amount, bytes32 nonce, address guardian) public {
+        vm.assume(guardian != address(0) && guardian != owner);
+        amount = bound(amount, 1, PER_TX);
+        vm.prank(owner);
+        vault.setGuardian(mandateId, guardian);
+        V.PaymentWitness memory w = _witness(META_A, 0, recipient, amount, nonce);
+        vm.prank(guardian);
+        vault.pauseMandate(mandateId);
+        vm.expectRevert(V.MandatePaused.selector);
+        vault.executeMandatePayment(mandateId, w);
+        assertEq(recipient.balance, 0);
+    }
+
     function testFuzz_revokedMandateNeverExecutes(uint256 amount, bytes32 nonce, uint8 rotations) public {
         amount = bound(amount, 1, PER_TX);
         V.PaymentWitness memory before = _witness(META_A, 0, recipient, amount, nonce);
