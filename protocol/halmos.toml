@@ -1,0 +1,8 @@
+# Halmos runs the symbolic `check_*` properties only (test/halmos/).
+# The Foundry `invariant_*` suites (test/invariants/) use handler contracts and run under
+# `forge test`; halmos 0.3.3 cannot map their handler targets and aborts with
+# "HalmosException: None is not found", so they are excluded here.
+# Author: Sirius (@siriusthemaster)
+
+[global]
+function = "check_"

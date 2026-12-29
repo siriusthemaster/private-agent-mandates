@@ -24,8 +24,11 @@ has an instant keystore kill switch.
 
 `executeMandatePayment(mandateId, witness)` succeeds only if all of these hold:
 
-- **(a) Caps.** `amount <= perTxCap`, `spentToday + amount <= dailyCap` (rolling UTC day), and
-  `spentEpoch + amount <= epochCap` (cumulative since the last keystore rotation). The witness opens the
+- **(a) Caps.** `amount <= perTxCap`, `spentToday + amount <= dailyCap` (a fixed UTC calendar-day
+  bucket, `block.timestamp / 86400`, not a rolling 24 hour window: up to `2 x dailyCap` can land within
+  seconds across midnight), and `spentEpoch + amount <= epochCap` (cumulative since the last keystore
+  rotation or revoke; a pause and resume or a policy update does not reset it). Size `epochCap` as the
+  real cumulative bound. The witness opens the
   stored accumulator; a tampered opening fails the commitment check.
 - **(b) Private allowlist.** The pair (recipient stealth meta-address id, payee address) is a leaf
   `keccak256(abi.encode(domain, metaId, recipient))` of the depth-16 Merkle tree whose root is inside the
@@ -50,9 +53,14 @@ The owner can withdraw the remaining mandate balance at any time.
 
 **Guardian pause.** `setGuardian(mandateId, guardian)` lets the owner name a key the agent never holds
 (for example a monitoring service). `pauseMandate` (owner or guardian) blocks payments. Only the owner
-can `unpauseMandate`, which also bumps epoch and nonce, so no witness signed before the resume becomes
-valid again (as with a rotation, the epoch spend budget restarts). The guardian cannot resume, withdraw,
-revoke, rotate or change the policy.
+can `unpauseMandate`, which bumps the keystore nonce, so no witness signed before the resume becomes
+valid again. The epoch is kept, so a pause and resume cycle does not refresh the epoch spend budget of
+the same agent key; only `rotateKeystoreRoot` starts a new epoch budget. The guardian cannot resume,
+withdraw, revoke, rotate or change the policy.
+
+**Policy update.** `updatePolicyCommitment` also bumps the keystore nonce (not the epoch). The agent
+digest does not include the policy commitment, so without the bump a witness signed before the update
+could be re-opened against the new policy.
 
 ## SDK (`sdk/`)
 
@@ -90,6 +98,11 @@ payee address, recipient redirect after signing, revoked mandate, paused mandate
 replay (exact and refreshed), stale ASP root (by age; a republish no longer halts a recent root),
 unpublished ASP root, recipient removed from the ASP set, expired policy, rogue signer, malleable
 signature, cross-chain replay.
+
+Halmos properties (`test/halmos/MandateHalmos.t.sol`, `halmos --match-contract MandateHalmos`): signature
+recovery rejects high s, bad v and wrong lengths for all inputs; only the owner changes the keystore
+state, agent, policy, guardian and revoked flag (the guardian can only set the pause flag); for any two
+owner operations epoch and nonce never decrease and revoked is sticky.
 
 Stateful invariants (`test/invariants/MandateInvariant.t.sol`): vault balance conservation, cumulative
 epoch and daily spend never exceed the caps, a revoked mandate never executes, a nullifier is never reused.
@@ -139,6 +152,7 @@ epoch and daily spend never exceed the caps, a revoked mandate never executes, a
   still executes. No on-chain change removes this ordering risk. Mitigations: send kill-switch and pause
   transactions through a private relay, keep `perTxCap` and `dailyCap` small, and set a guardian key that
   can react without the owner key (a pause costs about the same gas as a revoke, measured above).
-- **Audits and formal proofs.** No external audit, no Halmos run, no deployment. Tests are unit, fuzz,
+- **Audits and formal proofs.** No external audit and no deployment. Halmos covers only the signature
+  recovery and kill-switch access-control properties above, not the payment path. Tests are unit, fuzz,
   invariant and cross-language parity tests on the Foundry EVM.
 - **Native ETH only.** ERC-20 and HTTP 402 settlement adapters are not part of this build.

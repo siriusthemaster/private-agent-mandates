@@ -221,8 +221,12 @@ test("paused mandate is refused and resume invalidates earlier witnesses", () =>
   ctx.paused = true;
   assert.equal(checkPayment(ctx, req(META_A, 1n, "y"), NOW), "MANDATE_PAUSED");
   ctx.paused = false;
+  const before = ctx.keystore;
   ctx.keystore = applyUnpause(ctx.keystore);
   assert.equal(witnessIsCurrent(ctx.keystore, built.witness), false);
+  // a resume bumps the nonce only; the epoch and its spend budget are kept
+  assert.equal(ctx.keystore.epoch, before.epoch);
+  assert.equal(ctx.keystore.nonce, before.nonce + 1n);
 });
 
 test("adversarial: recipient allowlisted but not in the ASP innocence set is refused", () => {

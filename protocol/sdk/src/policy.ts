@@ -26,7 +26,10 @@ export interface AgentPolicyInput {
   /** Per-transaction cap. Give exactly one of perTxCapWei / perTxCapUsd. */
   perTxCapWei?: bigint;
   perTxCapUsd?: string;
-  /** Rolling daily cap. Give exactly one of dailyCapWei / dailyCapUsd. */
+  /**
+   * Daily cap per UTC calendar day (block.timestamp / 86400), not a rolling 24 hour window: up to
+   * 2 x dailyCap can be spent within seconds across midnight. Give exactly one of dailyCapWei / dailyCapUsd.
+   */
   dailyCapWei?: bigint;
   dailyCapUsd?: string;
   /** Optional cap per keystore epoch (between kill-switch rotations). Defaults to no extra limit (2^128-1). */
@@ -220,6 +223,10 @@ export function compilePolicy(input: AgentPolicyInput, salt: Hex = randomSalt())
   const epochCap = input.epochCapWei ?? (1n << 128n) - 1n;
   if (perTxCap === 0n || dailyCap === 0n) throw new Error("caps must be positive");
   if (perTxCap > dailyCap) throw new Error("per-tx cap exceeds daily cap");
+  // an epoch cap of 0 (or below the per-tx cap) silently yields a mandate that cannot pay
+  if (epochCap <= 0n) throw new Error("epoch cap must be positive");
+  if (epochCap < perTxCap) throw new Error("epoch cap is below the per-tx cap");
+  if (dailyCap >= 1n << 256n || epochCap >= 1n << 256n) throw new Error("cap exceeds uint256");
   if (input.allowlist.length === 0) throw new Error("allowlist is empty");
   const pairs = input.allowlist.map((e) => {
     assertAddress(e.recipient, "allowlist recipient");

@@ -174,12 +174,22 @@ export function signDigest(privateKey: Uint8Array, digest: Hex): Hex {
   return bytesToHex(out);
 }
 
+const SECP256K1_HALF_N = secp256k1.CURVE.n >> 1n;
+
+/**
+ * Recovers the signer exactly as the vault's `_recover` does. Signatures the vault rejects (high s,
+ * v outside {0, 1, 27, 28}, wrong length) throw here too, so a watcher never accepts a witness the
+ * vault would refuse.
+ */
 export function recoverSigner(digest: Hex, signature: Hex): Hex {
   const b = hexToBytes(signature);
   if (b.length !== 65) throw new Error("bad signature length");
   let v = b[64] as number;
-  if (v >= 27) v -= 27;
+  if (v < 27) v += 27;
+  if (v !== 27 && v !== 28) throw new Error("bad signature v");
+  v -= 27;
   const sig = secp256k1.Signature.fromCompact(b.slice(0, 64)).addRecoveryBit(v);
+  if (sig.s > SECP256K1_HALF_N) throw new Error("high-s signature (malleable)");
   const pub = sig.recoverPublicKey(personalMessageHash(digest)).toRawBytes(false);
   return ("0x" + bytesToHex(keccak(pub.slice(1))).slice(26)) as Hex;
 }

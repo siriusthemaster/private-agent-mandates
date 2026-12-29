@@ -5,7 +5,9 @@ pragma solidity 0.8.28;
 /// @notice Lets an owner fund an autonomous agent with a spending mandate whose policy stays private:
 ///         the vault stores only a `bytes32 policyCommitment`, never plaintext caps or recipient lists.
 ///         A payment executes only when a mandate witness proves all of:
-///           (a) amount <= per-transaction cap, rolling daily spend + amount <= daily cap, and keystore-epoch spend + amount <= epoch cap,
+///           (a) amount <= per-transaction cap, spend in the current UTC calendar day + amount <= daily cap
+///               (a fixed day bucket, not a rolling 24 hour window: up to 2 x dailyCap can land within
+///               seconds across midnight), and keystore-epoch spend + amount <= epoch cap,
 ///           (b) the pair (recipient stealth meta-address id, payee address) is a leaf of the private
 ///               Merkle allowlist, so the agent cannot choose the payee address,
 ///           (c) the recipient's association-set (ASP) Proof-of-Innocence membership is under the ASP
@@ -27,7 +29,10 @@ pragma solidity 0.8.28;
 ///      nonce. `rotateKeystoreRoot` bumps epoch and nonce and installs a new keystore root, which
 ///      invalidates every witness signed before the rotation. Both take effect in the block they land.
 ///      An optional guardian (set by the owner, independent of the agent) can `pauseMandate`; only the
-///      owner can `unpauseMandate`, which also bumps epoch and nonce so no pre-resume witness revives.
+///      owner can `unpauseMandate`, which bumps the keystore nonce so no pre-resume witness revives.
+///      A resume keeps the keystore epoch, so the epoch spend budget is NOT refreshed by a pause and
+///      resume cycle. `updatePolicyCommitment` also bumps the nonce, so a witness signed
+///      before a policy change cannot be re-opened against the new policy.
 ///
 ///      Hashing. Every commitment is `keccak256(abi.encode(...))` over 32-byte words with a domain
 ///      tag as the first word, so the TypeScript SDK reproduces each hash byte for byte.
@@ -260,6 +265,8 @@ contract PrivateAgentMandateVault {
     }
 
     /// @notice Owner replaces the private policy (for example after the ASP publishes a new root).
+    ///         Bumps the keystore nonce (not the epoch): every witness signed before the update is
+    ///         invalid, while the epoch spend budget carries over.
     function updatePolicyCommitment(bytes32 mandateId, bytes32 newPolicyCommitment) external {
         Mandate storage m = _mandates[mandateId];
         if (!m.exists) revert UnknownMandate();
@@ -267,6 +274,7 @@ contract PrivateAgentMandateVault {
         if (m.revoked) revert MandateIsRevoked();
         if (newPolicyCommitment == bytes32(0)) revert BadCommitment();
         m.policyCommitment = newPolicyCommitment;
+        m.keystoreNonce += 1;
         emit PolicyCommitmentUpdated(mandateId, newPolicyCommitment);
     }
 
@@ -321,8 +329,9 @@ contract PrivateAgentMandateVault {
         emit MandatePausedBy(mandateId, msg.sender);
     }
 
-    /// @notice Owner resumes a paused mandate. Bumps epoch and nonce, so every witness signed before
-    ///         the resume is invalid. As with a rotation, the epoch spend budget restarts.
+    /// @notice Owner resumes a paused mandate. Bumps the keystore nonce, so every witness signed before
+    ///         the resume is invalid. The epoch is kept, so the epoch spend budget does not restart:
+    ///         a pause and resume cycle never hands the same agent key a fresh epoch cap.
     function unpauseMandate(bytes32 mandateId) external {
         Mandate storage m = _mandates[mandateId];
         if (!m.exists) revert UnknownMandate();
@@ -330,7 +339,6 @@ contract PrivateAgentMandateVault {
         if (m.revoked) revert MandateIsRevoked();
         if (!m.paused) revert NotPaused();
         m.paused = false;
-        m.keystoreEpoch += 1;
         m.keystoreNonce += 1;
         emit MandateUnpaused(mandateId, m.keystoreEpoch, m.keystoreNonce);
     }

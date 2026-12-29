@@ -16,6 +16,7 @@ export const SELECTORS = {
   setGuardian: selector("setGuardian(bytes32,address)"),
   pauseMandate: selector("pauseMandate(bytes32)"),
   unpauseMandate: selector("unpauseMandate(bytes32)"),
+  updatePolicyCommitment: selector("updatePolicyCommitment(bytes32,bytes32)"),
 } as const;
 
 function word32(hex: string): Uint8Array {
@@ -80,21 +81,43 @@ export function pauseMandateCall(vault: Hex, mandateId: Hex): UnsignedCall {
   };
 }
 
-/** Owner call: resume a paused mandate; bumps epoch and nonce so earlier witnesses stay invalid. */
+/** Owner call: resume a paused mandate; bumps the nonce so earlier witnesses stay invalid. */
 export function unpauseMandateCall(vault: Hex, mandateId: Hex): UnsignedCall {
   assertHex32(mandateId, "mandateId");
   return {
     to: vault,
     data: (SELECTORS.unpauseMandate + mandateId.slice(2)) as Hex,
     value: 0n,
-    description: "Resume this mandate. Every witness signed before the resume becomes invalid.",
+    description:
+      "Resume this mandate. Every witness signed before the resume becomes invalid; the epoch spend budget is kept.",
   };
 }
 
-/** Local mirror of unpauseMandate(): epoch + 1, nonce + 1, same root. */
+/** Owner call: replace the policy commitment; bumps the nonce so earlier witnesses stay invalid. */
+export function updatePolicyCommitmentCall(vault: Hex, mandateId: Hex, newPolicyCommitment: Hex): UnsignedCall {
+  assertHex32(mandateId, "mandateId");
+  assertHex32(newPolicyCommitment, "newPolicyCommitment");
+  return {
+    to: vault,
+    data: (SELECTORS.updatePolicyCommitment + mandateId.slice(2) + newPolicyCommitment.slice(2)) as Hex,
+    value: 0n,
+    description: "Replace the private policy. Every witness signed before the update becomes invalid.",
+  };
+}
+
+/**
+ * Local mirror of unpauseMandate(): nonce + 1, same epoch and root. The epoch is kept so a pause and
+ * resume cycle never refreshes the epoch spend budget of the same agent key.
+ */
 export function applyUnpause(s: KeystoreState): KeystoreState {
   if (s.revoked) throw new Error("mandate revoked");
-  return { epoch: s.epoch + 1n, nonce: s.nonce + 1n, root: s.root, revoked: false };
+  return { epoch: s.epoch, nonce: s.nonce + 1n, root: s.root, revoked: false };
+}
+
+/** Local mirror of updatePolicyCommitment(): nonce + 1, same epoch and root. */
+export function applyPolicyUpdate(s: KeystoreState): KeystoreState {
+  if (s.revoked) throw new Error("mandate revoked");
+  return { epoch: s.epoch, nonce: s.nonce + 1n, root: s.root, revoked: false };
 }
 
 /** Local mirror of revokeMandate(): revoked, epoch + 1, nonce + 1. */
