@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-/bUCF9PxCKbDhfl9u8eeEOcgz2eLo/HMpbpSvv3ig+w='; style-src 'sha256-CTukEGkV/yHdEXpVwsyNXX8T98gaK35a35O4PaW4M6E='; img-src 'none'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="author" content="Sirius (@siriusthemaster)">
+<title>Private agent mandate demo</title>
+<style>
+:root { color-scheme: light dark; --bg:#f6f7f9; --fg:#14181f; --muted:#4b5563; --card:#ffffff; --line:#c9ced6; --ok:#0b6b3a; --bad:#a11d2d; --warn:#8a5a00; --accent:#1f4fd8; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0f1218; --fg:#e8ebf0; --muted:#a0a8b5; --card:#181c24; --line:#323a47; --ok:#4cc38a; --bad:#ff7a88; --warn:#e8b04a; --accent:#7ba0ff; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, sans-serif; }
+main { max-width:860px; margin:0 auto; padding:20px 16px 48px; }
+h1 { font-size:1.4rem; margin:0 0 4px; }
+h2 { font-size:1.05rem; margin:0 0 10px; }
+p.lead { color:var(--muted); margin:0 0 14px; }
+section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:0 0 14px; }
+#status { font-weight:600; padding:10px 14px; border-radius:8px; border:2px solid var(--line); background:var(--card); margin:0 0 14px; }
+#status[data-stage="1"], #status[data-stage="2"] { border-color:var(--ok); }
+#status[data-stage="3"] { border-color:var(--warn); }
+#status[data-stage="4"] { border-color:var(--bad); }
+.row { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin:0 0 10px; }
+label { display:flex; flex-direction:column; font-size:.85rem; color:var(--muted); gap:3px; }
+input, select { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; min-width:120px; }
+fieldset { border:1px solid var(--line); border-radius:8px; margin:0 0 10px; padding:6px 10px; min-width:0; }
+legend { font-size:.85rem; color:var(--muted); padding:0 4px; }
+fieldset label { flex-direction:row; align-items:center; color:var(--fg); font-size:.95rem; gap:8px; margin:2px 0; min-height:32px; overflow-wrap:anywhere; }
+fieldset input { min-width:0; }
+button { font:inherit; font-weight:600; min-height:44px; padding:8px 14px; border-radius:8px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+button.danger { border-color:var(--bad); background:var(--bad); color:#fff; }
+button:disabled { background:transparent; color:var(--muted); border-color:var(--line); cursor:not-allowed; }
+.why { display:block; font-size:.82rem; color:var(--warn); min-height:1.2em; margin:3px 0 0; overflow-wrap:anywhere; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+.act { display:inline-block; vertical-align:top; margin:0 10px 8px 0; max-width:260px; }
+dl { display:grid; grid-template-columns:max-content 1fr; gap:2px 14px; margin:0; font-size:.92rem; }
+dt { color:var(--muted); }
+dd { margin:0; word-break:break-all; }
+ol#log { margin:0; padding-left:22px; font-size:.92rem; overflow-wrap:anywhere; }
+ol#log li.ok { color:var(--ok); }
+ol#log li.no { color:var(--bad); }
+ol#log li.sys { color:var(--muted); }
+footer { color:var(--muted); font-size:.85rem; }
+@media (max-width: 600px) {
+  main { padding:14px 12px 40px; }
+  section { padding:12px; }
+  .row > label { flex:1 1 100%; }
+  input, select { min-width:0; width:100%; min-height:44px; }
+  fieldset input { width:auto; min-height:0; }
+  .act { display:block; max-width:none; margin-right:0; }
+  .act button { width:100%; }
+  dl { grid-template-columns:1fr; gap:0; }
+  dt { margin-top:6px; }
+}
+.sr { position:absolute; left:-9999px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Private agent mandate demo</h1>
+<p class="lead">A spend policy for an AI agent, checked locally, with an instant kill switch. Demo data only. Nothing is signed, sent, stored or fetched. No network is used.</p>
+
+<p id="status" role="status" aria-live="polite" data-stage="0">Status: no mandate yet</p>
+
+<section aria-labelledby="h-create">
+<h2 id="h-create">1. Create mandate</h2>
+<div class="row">
+<label>Agent
+<select id="agent"><option value="research-bot">research-bot</option><option value="booking-bot">booking-bot</option><option value="ops-bot">ops-bot</option></select></label>
+<label>Spend cap per period (demo units)
+<input id="cap" type="number" min="1" max="10000" step="1" value="100"></label>
+<label>Period
+<select id="period"><option value="1">1 day</option><option value="7">7 days</option></select></label>
+<label>Expiry (days from now)
+<input id="expiry" type="number" min="1" max="30" step="1" value="3"></label>
+</div>
+<fieldset id="allow"><legend>Allowed recipients</legend>
+<label><input type="checkbox" value="0" checked> Vendor A (0x000000000000000000000000000000000000a001)</label>
+<label><input type="checkbox" value="1" checked> Vendor B (0x000000000000000000000000000000000000a002)</label>
+<label><input type="checkbox" value="2"> Vendor C (0x000000000000000000000000000000000000a003)</label>
+<label><input type="checkbox" value="3"> Unlisted wallet (0x000000000000000000000000000000000000dead)</label>
+</fieldset>
+<div class="act"><button id="b-create" type="button">Create mandate</button><span class="why" id="w-create"></span></div>
+</section>
+
+<section aria-labelledby="h-state">
+<h2 id="h-state">Mandate state</h2>
+<dl>
+<dt>Demo clock</dt><dd id="s-clock"></dd>
+<dt>Agent</dt><dd id="s-agent">none</dd>
+<dt>Cap this period</dt><dd id="s-cap">none</dd>
+<dt>Spent this period</dt><dd id="s-spent">0</dd>
+<dt>Remaining</dt><dd id="s-rem">none</dd>
+<dt>Expires</dt><dd id="s-exp">none</dd>
+<dt>Policy digest (demo)</dt><dd id="s-dig">none</dd>
+</dl>
+</section>
+
+<section aria-labelledby="h-spend">
+<h2 id="h-spend">2. Agent payment attempts</h2>
+<div class="row">
+<label>Recipient
+<select id="to"><option value="0">Vendor A</option><option value="1">Vendor B</option><option value="2">Vendor C</option><option value="3">Unlisted wallet</option></select></label>
+<label>Amount (demo units)
+<input id="amt" type="number" min="1" max="100000" step="1" value="30"></label>
+</div>
+<div class="act"><button id="b-pay" type="button">Agent attempts payment</button><span class="why" id="w-pay"></span></div>
+<div class="act"><button id="b-day" type="button">Advance demo clock by 1 day</button><span class="why" id="w-day"></span></div>
+</section>
+
+<section aria-labelledby="h-kill">
+<h2 id="h-kill">3. Kill switch</h2>
+<div class="act"><button id="b-kill" type="button" class="danger">Revoke mandate now</button><span class="why" id="w-kill"></span></div>
+</section>
+
+<section aria-labelledby="h-log">
+<h2 id="h-log">Decision log</h2>
+<ol id="log"></ol>
+</section>
+
+<footer>Sirius (@siriusthemaster). Deterministic local demo for the private agent mandate protocol reference. Not deployed. No on-chain action happens here.</footer>
+</main>
+<script>
+"use strict";
+(function () {
+  var START = Date.UTC(2026, 11, 28, 0, 0, 0);
+  var DAY = 86400000;
+  var RECIPIENTS = [
+    { name: "Vendor A", addr: "0x000000000000000000000000000000000000a001" },
+    { name: "Vendor B", addr: "0x000000000000000000000000000000000000a002" },
+    { name: "Vendor C", addr: "0x000000000000000000000000000000000000a003" },
+    { name: "Unlisted wallet", addr: "0x000000000000000000000000000000000000dead" }
+  ];
+  var STAGES = [
+    "Status: no mandate yet",
+    "Status: mandate active",
+    "Status: agent spending under policy",
+    "Status: mandate expired, spends blocked",
+    "Status: mandate revoked, spends blocked"
+  ];
+  var stage = 0;
+  var now = START;
+  var m = null; // mandate
+  var seq = 0;
+
+  function $(id) { return document.getElementById(id); }
+
+  function setStage(n) {
+    if (n > stage) { stage = n; }
+    var el = $("status");
+    el.textContent = STAGES[stage];
+    el.setAttribute("data-stage", String(stage));
+  }
+
+  function digest(s) {
+    var h = 0x811c9dc5 >>> 0, i;
+    for (i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return "0x" + ("00000000" + h.toString(16)).slice(-8);
+  }
+  function fmt(t) { return new Date(t).toISOString().slice(0, 10) + " (day " + Math.floor((t - START) / DAY) + ")"; }
+  function wholeNumber(v) {
+    return /^\d+$/.test(String(v).trim()) ? parseInt(v, 10) : NaN;
+  }
+  function log(kind, text) {
+    seq += 1;
+    var li = document.createElement("li");
+    li.className = kind;
+    li.textContent = "#" + seq + " [" + fmt(now) + "] " + text;
+    $("log").appendChild(li);
+  }
+
+  function expired() { return m !== null && now >= m.expiresAt; }
+  function periodIndex() { return Math.floor((now - m.createdAt) / (m.periodDays * DAY)); }
+  function spentNow() { return m.spentPeriod === periodIndex() ? m.spent : 0; }
+
+  function checkExpiry() {
+    if (m && !m.revoked && expired()) { setStage(3); }
+  }
+
+  function decide(recipientIdx, amount) {
+    if (!m) { return { ok: false, reason: "no mandate" }; }
+    if (m.revoked) { return { ok: false, reason: "mandate revoked" }; }
+    if (expired()) { return { ok: false, reason: "mandate expired" }; }
+    if (m.allowed.indexOf(recipientIdx) < 0) { return { ok: false, reason: "recipient not allowed" }; }
+    if (amount > m.cap - spentNow()) { return { ok: false, reason: "cap exceeded (remaining " + (m.cap - spentNow()) + ")" }; }
+    return { ok: true, reason: "within policy" };
+  }
+
+  function setBtn(id, whyId, reason) {
+    var b = $(id), w = $(whyId);
+    b.disabled = reason !== "";
+    w.textContent = reason === "" ? "" : "Disabled: " + reason;
+    if (reason === "") { b.removeAttribute("aria-describedby"); } else { b.setAttribute("aria-describedby", whyId); }
+  }
+
+  function readCreateForm() {
+    var cap = wholeNumber($("cap").value), exp = wholeNumber($("expiry").value);
+    var boxes = $("allow").querySelectorAll("input"), allowed = [], i;
+    for (i = 0; i < boxes.length; i++) { if (boxes[i].checked) { allowed.push(parseInt(boxes[i].value, 10)); } }
+    return { cap: cap, exp: exp, allowed: allowed };
+  }
+
+  function render() {
+    checkExpiry();
+    $("s-clock").textContent = fmt(now);
+    if (m) {
+      var rem = m.cap - spentNow();
+      $("s-agent").textContent = m.agent;
+      $("s-cap").textContent = m.cap + " per " + m.periodDays + " day(s)";
+      $("s-spent").textContent = String(spentNow());
+      $("s-rem").textContent = String(rem);
+      $("s-exp").textContent = fmt(m.expiresAt) + (m.revoked ? ", revoked" : expired() ? ", expired" : "");
+      $("s-dig").textContent = m.digest;
+    }
+    // create
+    var f = readCreateForm(), why = "";
+    if (m) { why = m.revoked ? "mandate revoked, revocation is final in this demo" : "mandate already created"; }
+    else if (!(f.cap >= 1 && f.cap <= 10000)) { why = "cap must be a whole number from 1 to 10000"; }
+    else if (!(f.exp >= 1 && f.exp <= 30)) { why = "expiry must be a whole number of days from 1 to 30"; }
+    else if (f.allowed.length === 0) { why = "pick at least one allowed recipient"; }
+    setBtn("b-create", "w-create", why);
+    // pay
+    var amt = wholeNumber($("amt").value);
+    why = "";
+    if (!m) { why = "no mandate created yet"; }
+    else if (m.revoked) { why = "mandate revoked"; }
+    else if (expired()) { why = "mandate expired"; }
+    else if (!(amt >= 1 && amt <= 100000)) { why = "amount must be a whole number from 1 to 100000"; }
+    setBtn("b-pay", "w-pay", why);
+    // clock
+    setBtn("b-day", "w-day", m ? "" : "no mandate created yet");
+    // kill
+    why = "";
+    if (!m) { why = "no mandate to revoke"; }
+    else if (m.revoked) { why = "mandate already revoked"; }
+    setBtn("b-kill", "w-kill", why);
+    $("cap").disabled = $("period").disabled = $("expiry").disabled = $("agent").disabled = m !== null;
+    var boxes = $("allow").querySelectorAll("input"), i;
+    for (i = 0; i < boxes.length; i++) { boxes[i].disabled = m !== null; }
+  }
+
+  function create() {
+    if ($("b-create").disabled) { return; }
+    var f = readCreateForm();
+    var periodDays = parseInt($("period").value, 10);
+    var agent = $("agent").value;
+    m = {
+      agent: agent, cap: f.cap, periodDays: periodDays, allowed: f.allowed,
+      createdAt: now, expiresAt: now + f.exp * DAY, revoked: false, spent: 0, spentPeriod: 0,
+      digest: digest(agent + "|" + f.cap + "|" + periodDays + "|" + f.allowed.join(",") + "|" + f.exp)
+    };
+    setStage(1);
+    log("sys", "mandate created for " + agent + ", cap " + f.cap + " per " + periodDays + " day(s), " + f.allowed.length + " allowed recipient(s), expires in " + f.exp + " day(s)");
+    render();
+  }
+
+  function pay() {
+    if ($("b-pay").disabled) { return; }
+    var idx = parseInt($("to").value, 10), amount = wholeNumber($("amt").value);
+    var d = decide(idx, amount);
+    var r = RECIPIENTS[idx];
+    if (d.ok) {
+      var p = periodIndex();
+      if (m.spentPeriod !== p) { m.spentPeriod = p; m.spent = 0; }
+      m.spent += amount;
+      setStage(2);
+      log("ok", "ALLOWED " + amount + " to " + r.name + " (" + d.reason + ")");
+    } else {
+      log("no", "REJECTED " + amount + " to " + r.name + ": " + d.reason);
+    }
+    render();
+  }
+
+  function advance() {
+    if ($("b-day").disabled) { return; }
+    now += DAY;
+    log("sys", "demo clock advanced by 1 day");
+    if (m && !m.revoked && expired()) { log("sys", "mandate expired by policy"); }
+    render();
+  }
+
+  function kill() {
+    if ($("b-kill").disabled) { return; }
+    m.revoked = true;
+    setStage(4);
+    log("sys", "KILL SWITCH: mandate revoked, all later spends are rejected");
+    render();
+  }
+
+  $("b-create").addEventListener("click", create);
+  $("b-pay").addEventListener("click", pay);
+  $("b-day").addEventListener("click", advance);
+  $("b-kill").addEventListener("click", kill);
+  ["cap", "expiry", "amt", "period", "agent", "to"].forEach(function (id) { $(id).addEventListener("input", render); });
+  $("allow").addEventListener("change", render);
+  render();
+})();
+</script>
+</body>
+</html>
