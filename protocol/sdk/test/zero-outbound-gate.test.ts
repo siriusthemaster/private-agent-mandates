@@ -50,7 +50,7 @@ test("deriving a meta-address id, policy commitment and gated display makes 0 ou
     const A = meta("A");
     const id = metaAddressId(A);
     const asp = buildAspTree([id]);
-    const bundle = compilePolicy({ dailyCapUsd: "10", perTxCapUsd: "5", ethUsdPrice: "3200", allowlist: [{ stealthMetaAddress: A, recipient: "0x00000000000000000000000000000000000000a1" }], expiry: 1_900_000_000n, aspRoot: asp.root });
+    const bundle = compilePolicy({ dailyCapUsd: "10", perTxCapUsd: "5", epochCapUsd: "50", ethUsdPrice: "3200", allowlist: [{ stealthMetaAddress: A, recipient: "0x00000000000000000000000000000000000000a1" }], expiry: 1_900_000_000n, aspRoot: asp.root });
     const commitment = hashPolicy(bundle.policy);
     new MerkleTree(bundle.allowlistLeaves);
     shown = showIfVerified(PIN, GOOD, A);

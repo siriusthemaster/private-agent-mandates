@@ -91,7 +91,7 @@ contract MandateFixture is Test, TreeLib {
         mandateId = vault.computeMandateId(owner, 0);
         bytes32 sc = vault.hashSpend(mandateId, s);
         vm.prank(owner);
-        bytes32 id = vault.registerMandate{value: 10 ether}(agent, pc, sc, keccak256("keystore-root-1"));
+        bytes32 id = vault.registerMandate{value: 10 ether}(agent, pc, sc, keccak256("keystore-root-1"), 0);
         assertEq(id, mandateId);
     }
 
@@ -191,7 +191,7 @@ contract MandateFixture is Test, TreeLib {
                 w.keystoreRoot
             )
         );
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, vault.signedPaymentHash(digest));
         return abi.encodePacked(r, s, v);
     }
 
@@ -222,9 +222,9 @@ contract MandateVaultTest is MandateFixture {
     function test_registerRejectsBadInputs() public {
         vm.startPrank(owner);
         vm.expectRevert(V.ZeroAddress.selector);
-        vault.registerMandate(address(0), bytes32(uint256(1)), bytes32(uint256(1)), bytes32(uint256(1)));
+        vault.registerMandate(address(0), bytes32(uint256(1)), bytes32(uint256(1)), bytes32(uint256(1)), 1);
         vm.expectRevert(V.BadCommitment.selector);
-        vault.registerMandate(agent, bytes32(0), bytes32(uint256(1)), bytes32(uint256(1)));
+        vault.registerMandate(agent, bytes32(0), bytes32(uint256(1)), bytes32(uint256(1)), 1);
         vm.stopPrank();
         vm.expectRevert(V.BadParameter.selector);
         new V(address(0), 1 days);

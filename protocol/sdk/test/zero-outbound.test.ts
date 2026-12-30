@@ -75,6 +75,7 @@ test("policy compilation, witness building and kill-switch calldata make 0 outbo
         { stealthMetaAddress: meta("B"), recipient: "0x000000000000000000000000000000000000cafe" },
       ],
       expiry: NOW + 86_400n,
+      epochCapUsd: "16000",
       aspRoot: aspTree.root,
     });
     const ctx: MandateContext = {

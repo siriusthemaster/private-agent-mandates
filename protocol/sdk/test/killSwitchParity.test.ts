@@ -104,42 +104,43 @@ test("the daily cap is a UTC calendar-day bucket; 2 x dailyCap fits across midni
   assert.equal(checkPayment(ctx, req(1n, "5"), midnight), "OVER_DAILY_CAP");
 });
 
-test("recoverSigner mirrors the vault: high s and bad v are rejected, v 0/1 accepted", () => {
+test("recoverSigner mirrors the vault: high s and any v outside {27, 28} are rejected", () => {
   const ctx = setup();
   const built = buildMandateWitness(ctx, req(1n, "sig"), agentKey, NOW);
   const { agentSignature, ...unsigned } = built.witness;
   const digest = paymentDigest(ctx, unsigned, built.nullifier, built.nextAccumulator);
   const raw = hexToBytes(agentSignature);
-  assert.equal(recoverSigner(digest, agentSignature).toLowerCase(), agentAddr.toLowerCase());
+  assert.equal(recoverSigner(digest, agentSignature, ctx.vault).toLowerCase(), agentAddr.toLowerCase());
 
   // v in {0, 1} is accepted, as by the vault
   const v01 = raw.slice();
   v01[64] = (raw[64] as number) - 27;
-  assert.equal(recoverSigner(digest, bytesToHex(v01)).toLowerCase(), agentAddr.toLowerCase());
+  assert.throws(() => recoverSigner(digest, bytesToHex(v01), ctx.vault), /bad signature v/);
 
   // malleated (r, n - s, v ^ 1) recovers the same key in plain ECDSA but the vault rejects it
   const s = BigInt(bytesToHex(raw.slice(32, 64)));
   const hi = raw.slice();
   hi.set(hexToBytes("0x" + (N - s).toString(16).padStart(64, "0")), 32);
   hi[64] = (raw[64] as number) === 27 ? 28 : 27;
-  assert.throws(() => recoverSigner(digest, bytesToHex(hi)), /high-s/);
+  assert.throws(() => recoverSigner(digest, bytesToHex(hi), ctx.vault), /high-s/);
 
   for (const v of [2, 3, 26, 29, 30, 255]) {
     const bad = raw.slice();
     bad[64] = v;
-    assert.throws(() => recoverSigner(digest, bytesToHex(bad)), /bad signature v/);
+    assert.throws(() => recoverSigner(digest, bytesToHex(bad), ctx.vault), /bad signature v/);
   }
-  assert.throws(() => recoverSigner(digest, bytesToHex(raw.slice(0, 64))), /length/);
+  assert.throws(() => recoverSigner(digest, bytesToHex(raw.slice(0, 64)), ctx.vault), /length/);
   // the SDK signer itself always emits low-s, v in {27, 28}
-  const own = hexToBytes(signDigest(agentKey, digest));
+  const own = hexToBytes(signDigest(agentKey, digest, ctx.vault));
   assert.ok(own[64] === 27 || own[64] === 28);
   assert.ok(BigInt(bytesToHex(own.slice(32, 64))) <= N >> 1n);
 });
 
-test("compilePolicy rejects an epoch cap of 0 or below the per-tx cap", () => {
+test("compilePolicy requires an explicit epoch cap and rejects 0 or below per-tx cap", () => {
   const aspRoot = buildAspTree([metaAddressId(META_A)]).root;
+  assert.throws(() => compilePolicy({ ...base, aspRoot }), /epochCap/);
   assert.throws(() => compilePolicy({ ...base, epochCapWei: 0n, aspRoot }), /epoch cap must be positive/);
-  assert.throws(() => compilePolicy({ ...base, epochCapWei: -1n, aspRoot }), /epoch cap must be positive/);
+  assert.throws(() => compilePolicy({ ...base, epochCapWei: -1n, aspRoot }), /epochCap negative/);
   assert.throws(() => compilePolicy({ ...base, epochCapWei: 10n ** 18n - 1n, aspRoot }), /below the per-tx cap/);
   assert.throws(() => compilePolicy({ ...base, epochCapWei: 1n << 256n, aspRoot }), /uint256/);
   assert.equal(compilePolicy({ ...base, epochCapWei: 10n ** 18n, aspRoot }).policy.epochCap, 10n ** 18n);

@@ -42,14 +42,14 @@ has an instant keystore kill switch.
 - **(e) Replay protection.** `nullifier = keccak256(nullifierDomain, mandateId, epoch, paymentNonce)` must
   be unused. The nullifier domain is separate from the payment digest domain.
 
-The agent signs (EIP-191 personal message) a digest binding chain id, vault, mandate id, recipient stealth
+The agent signs `signedPaymentHash(digest)` (EIP-191 version 0x00, vault as intended validator, rejecting generic `personal_sign` and non-canonical `v` outside `{27, 28}`) over a digest binding chain id, vault, mandate id, recipient stealth
 address, recipient meta-address id, amount, nullifier, next accumulator, epoch, nonce and keystore root.
 A relayer can submit the witness but cannot redirect or alter it.
 
 **Kill switch.** `revokeMandate()` permanently disables the mandate and bumps epoch and nonce.
 `rotateKeystoreRoot(newRoot, newAgent)` bumps epoch and nonce and installs a new root (optionally a new
 agent key), which invalidates every witness signed earlier. Both take effect in the block they land.
-The owner can withdraw the remaining mandate balance at any time.
+The owner can withdraw the remaining mandate balance at any time, including via `WITHDRAW_ALL` (`type(uint256).max`) so an exit sent alongside a kill switch never reverts if an agent payment lands first. `registerMandate` also checks `expectedIndex` so concurrent registrations cannot silently reorder into mismatched accumulators.
 
 **Guardian pause.** `setGuardian(mandateId, guardian)` lets the owner name a key the agent never holds
 (for example a monitoring service). `pauseMandate` (owner or guardian) blocks payments. Only the owner
@@ -111,12 +111,12 @@ epoch and daily spend never exceed the caps, a revoked mandate never executes, a
 
 | Function | Gas |
 | --- | --- |
-| `registerMandate` | 206,668 |
-| `executeMandatePayment` (first payment of a mandate) | 236,954 |
-| `executeMandatePayment` (later payment) | 197,380 |
+| `registerMandate` | 206,940 |
+| `executeMandatePayment` (first payment of a mandate) | 236,955 |
+| `executeMandatePayment` (later payment) | 197,401 |
 | `rotateKeystoreRoot` | 45,328 |
 | `pauseMandate` (guardian) | 33,794 |
-| `revokeMandate` | 32,817 |
+| `revokeMandate` | 32,839 |
 
 ## Threat model
 

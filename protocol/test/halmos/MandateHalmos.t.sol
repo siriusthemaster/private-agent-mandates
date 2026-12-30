@@ -30,7 +30,7 @@ contract MandateHalmos is Test {
         h = new RecoverHarness();
         vault = new V(address(0xA5), 1 days);
         vm.prank(OWNER);
-        id = vault.registerMandate(AGENT, keccak256("pc"), keccak256("acc"), keccak256("root"));
+        id = vault.registerMandate(AGENT, keccak256("pc"), keccak256("acc"), keccak256("root"), 0);
         vm.prank(OWNER);
         vault.setGuardian(id, GUARDIAN);
     }
@@ -116,5 +116,37 @@ contract MandateHalmos is Test {
         }
         if (op == 4) assert(!m1.paused);
         if (op == 0) assert(m1.revoked);
+    }
+
+    /// Once a mandate is revoked, executeMandatePayment always reverts MandateIsRevoked for any caller and witness.
+    function check_noSpendAfterRevoke(address caller, uint256 amount, address payable recipient, bytes32 nonce) public {
+        vm.prank(OWNER);
+        vault.revokeMandate(id);
+
+        V.PaymentWitness memory w;
+        w.amount = amount;
+        w.recipient = recipient;
+        w.paymentNonce = nonce;
+        w.keystoreEpoch = 1;
+        w.keystoreNonce = 0;
+        w.keystoreRoot = keccak256("root");
+
+        vm.prank(caller);
+        (bool ok, bytes memory ret) = address(vault).call(abi.encodeCall(V.executeMandatePayment, (id, w)));
+        assert(!ok);
+        assert(ret.length >= 4 && bytes4(ret) == V.MandateIsRevoked.selector);
+    }
+
+    /// WITHDRAW_ALL empties whatever balance remains on the mandate back to the owner.
+    function check_withdrawAllEmptiesMandate(uint96 funded) public {
+        vm.assume(funded > 0);
+        uint256 all = vault.WITHDRAW_ALL();
+        vm.deal(OWNER, uint256(funded));
+        vm.prank(OWNER);
+        vault.fundMandate{value: uint256(funded)}(id);
+
+        vm.prank(OWNER);
+        vault.withdrawMandate(id, payable(OWNER), all);
+        assert(vault.mandateBalance(id) == 0);
     }
 }

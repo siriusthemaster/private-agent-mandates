@@ -44,7 +44,7 @@ contract MultiMandateHandler is MandateFixture {
         bytes32 pc = vault.hashPolicy(_policy(policySalt));
         bytes32 sc = vault.hashSpend(id2, s0);
         vm.prank(OWNER2);
-        vault.registerMandate{value: 5 ether}(agent, pc, sc, keccak256("ks2"));
+        vault.registerMandate{value: 5 ether}(agent, pc, sc, keccak256("ks2"), 0);
         ids[1] = id2;
         locals[1] = Local(s0.epoch, s0.day, 0, 0, s0.salt);
         deposited[0] = 10 ether;

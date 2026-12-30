@@ -48,6 +48,8 @@ contract PrivateAgentMandateVault {
 
     uint256 public constant TREE_DEPTH = 16;
     uint256 public constant DAY = 1 days;
+    /// @notice Sentinel for `withdrawMandate`: withdraw the full remaining mandate balance.
+    uint256 public constant WITHDRAW_ALL = type(uint256).max;
     uint256 private constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     // ------------------------------------------------------------------ types
@@ -181,6 +183,7 @@ contract PrivateAgentMandateVault {
     error NotOwnerOrGuardian();
     error MandatePaused();
     error NotPaused();
+    error UnexpectedMandateIndex();
 
     constructor(address aspPublisher, uint256 aspRootMaxAge) {
         if (aspPublisher == address(0) || aspRootMaxAge == 0) revert BadParameter();
@@ -223,18 +226,23 @@ contract PrivateAgentMandateVault {
         return keccak256(abi.encode(MANDATE_ID_DOMAIN, owner, ownerIndex));
     }
 
-    /// @notice Registers a mandate. Only commitments are stored.
+    /// @notice Registers a mandate at `expectedIndex`. Only commitments are stored.
+    ///         Checking `expectedIndex` prevents concurrent registrations from being reordered
+    ///         into a different `mandateId` whose `initialSpendAccumulator` could never be opened.
     function registerMandate(
         address agent,
         bytes32 policyCommitment,
         bytes32 initialSpendAccumulator,
-        bytes32 keystoreRoot
+        bytes32 keystoreRoot,
+        uint256 expectedIndex
     ) external payable returns (bytes32 mandateId) {
         if (agent == address(0)) revert ZeroAddress();
         if (policyCommitment == bytes32(0) || initialSpendAccumulator == bytes32(0) || keystoreRoot == bytes32(0)) {
             revert BadCommitment();
         }
-        uint256 idx = ownerMandateCount[msg.sender]++;
+        uint256 idx = ownerMandateCount[msg.sender];
+        if (idx != expectedIndex) revert UnexpectedMandateIndex();
+        ownerMandateCount[msg.sender] = idx + 1;
         mandateId = computeMandateId(msg.sender, idx);
         _mandates[mandateId] = Mandate({
             owner: msg.sender,
@@ -344,13 +352,16 @@ contract PrivateAgentMandateVault {
     }
 
     /// @notice Owner withdraws funds from a mandate (full exit after a kill switch, or partial).
+    ///         Passing `WITHDRAW_ALL` withdraws whatever balance remains at execution time so an exit
+    ///         submitted alongside a kill switch cannot revert due to a payment ordered before it.
     function withdrawMandate(bytes32 mandateId, address payable to, uint256 amount) external nonReentrant {
         Mandate storage m = _mandates[mandateId];
         if (!m.exists) revert UnknownMandate();
         if (msg.sender != m.owner) revert NotOwner();
         if (to == address(0)) revert ZeroAddress();
-        if (amount == 0) revert ZeroValue();
         uint256 bal = mandateBalance[mandateId];
+        if (amount == WITHDRAW_ALL) amount = bal;
+        if (amount == 0) revert ZeroValue();
         if (amount > bal) revert InsufficientMandateBalance();
         mandateBalance[mandateId] = bal - amount;
         (bool ok,) = to.call{value: amount}("");
@@ -398,7 +409,7 @@ contract PrivateAgentMandateVault {
         return keccak256(abi.encode(NULLIFIER_DOMAIN, mandateId, uint256(epoch), paymentNonce));
     }
 
-    /// @notice Digest the agent signs (EIP-191 personal message wrapping is applied on top).
+    /// @notice Digest the agent authorizes. The agent signs `signedPaymentHash(digest)`, not the digest itself.
     function paymentDigest(
         bytes32 mandateId,
         PaymentWitness calldata w,
@@ -421,6 +432,13 @@ contract PrivateAgentMandateVault {
                 w.keystoreRoot
             )
         );
+    }
+
+    /// @notice Hash the agent key actually signs: EIP-191 version 0x00 ("data with intended validator"),
+    ///         `keccak256(0x19 || 0x00 || address(this) || digest)`. A generic `personal_sign` (0x45)
+    ///         or EIP-712 (0x01) signature from the same key can never match it.
+    function signedPaymentHash(bytes32 digest) public view returns (bytes32) {
+        return keccak256(abi.encodePacked(bytes1(0x19), bytes1(0x00), address(this), digest));
     }
 
     function verifyMerkle(bytes32 root, bytes32 leaf, uint256 index, bytes32[] calldata proof)
@@ -508,7 +526,7 @@ contract PrivateAgentMandateVault {
 
         // agent authorization, bound to chain, vault, epoch, nonce, root and the new accumulator
         bytes32 digest = paymentDigest(mandateId, w, nullifier, nextAcc);
-        if (_recover(digest, w.agentSignature) != m.agent) revert BadAgentSignature();
+        if (_recover(signedPaymentHash(digest), w.agentSignature) != m.agent) revert BadAgentSignature();
 
         uint256 bal = mandateBalance[mandateId];
         if (w.amount > bal) revert InsufficientMandateBalance();
@@ -527,7 +545,8 @@ contract PrivateAgentMandateVault {
         emit MandatePaymentExecuted(mandateId, nullifier, w.recipient, w.amount, nextAcc, m.keystoreEpoch);
     }
 
-    function _recover(bytes32 digest, bytes calldata sig) internal pure returns (address) {
+    /// @dev Strict 65-byte r||s||v recovery over an already wrapped hash. Rejects high-s and every v other than 27 or 28.
+    function _recover(bytes32 hash, bytes calldata sig) internal pure returns (address) {
         if (sig.length != 65) return address(0);
         bytes32 r;
         bytes32 s;
@@ -538,9 +557,7 @@ contract PrivateAgentMandateVault {
             v := byte(0, calldataload(add(sig.offset, 64)))
         }
         if (uint256(s) > SECP256K1_HALF_N) return address(0);
-        if (v < 27) v += 27;
         if (v != 27 && v != 28) return address(0);
-        bytes32 ethDigest = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest));
-        return ecrecover(ethDigest, v, r, s);
+        return ecrecover(hash, v, r, s);
     }
 }

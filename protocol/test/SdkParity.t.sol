@@ -77,12 +77,10 @@ contract SdkParityTest is Test {
         v.setAspRoot(_b32("aspRoot"));
         vm.deal(OWNER, 1 ether);
         vm.prank(OWNER);
-        bytes32 id = v.registerMandate{value: 1 ether}(
-            vm.parseJsonAddress(json, ".agent"),
+        bytes32 id = v.registerMandate{value: 1 ether}(vm.parseJsonAddress(json, ".agent"),
             _b32("policyCommitment"),
             _b32("initialSpendAccumulator"),
-            _b32("keystoreRoot")
-        );
+            _b32("keystoreRoot"), 0);
         assertEq(id, vault.computeMandateId(OWNER, 0));
 
         bytes32[] memory ids = _arr("metaIds");

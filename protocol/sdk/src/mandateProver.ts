@@ -160,13 +160,25 @@ export function paymentDigest(
   ]);
 }
 
+/**
+ * Hash the agent key signs: EIP-191 version 0x00 ("data with intended validator"),
+ * keccak256(0x19 || 0x00 || vault || digest). A generic personal_sign (0x45) or EIP-712 (0x01)
+ * signature from the same key can never match it.
+ */
+export function signedPaymentHash(vault: Hex, digest: Hex): Uint8Array {
+  assertAddress(vault, "vault");
+  assertHex32(digest, "digest");
+  return keccak(concat([new Uint8Array([0x19, 0x00]), hexToBytes(vault), hexToBytes(digest)]));
+}
+
+/** Legacy EIP-191 personal-message hash. Rejected by the vault; kept for negative tests. */
 export function personalMessageHash(digest: Hex): Uint8Array {
   return keccak(concat([utf8("\x19Ethereum Signed Message:\n32"), hexToBytes(digest)]));
 }
 
-/** Signs a digest as an Ethereum personal message; returns 65-byte r||s||v. */
-export function signDigest(privateKey: Uint8Array, digest: Hex): Hex {
-  const msg = personalMessageHash(digest);
+/** Signs a payment digest for `vault`; returns 65-byte r||s||v with low-s and v in {27, 28}. */
+export function signDigest(privateKey: Uint8Array, digest: Hex, vault: Hex): Hex {
+  const msg = signedPaymentHash(vault, digest);
   const sig = secp256k1.sign(msg, privateKey);
   const out = new Uint8Array(65);
   out.set(sig.toCompactRawBytes(), 0);
@@ -177,20 +189,17 @@ export function signDigest(privateKey: Uint8Array, digest: Hex): Hex {
 const SECP256K1_HALF_N = secp256k1.CURVE.n >> 1n;
 
 /**
- * Recovers the signer exactly as the vault's `_recover` does. Signatures the vault rejects (high s,
- * v outside {0, 1, 27, 28}, wrong length) throw here too, so a watcher never accepts a witness the
- * vault would refuse.
+ * Recovers the signer exactly as the vault's `_recover` does: 65 bytes, low s, v strictly 27 or 28,
+ * over `signedPaymentHash(vault, digest)`. Throws on anything the vault rejects.
  */
-export function recoverSigner(digest: Hex, signature: Hex): Hex {
+export function recoverSigner(digest: Hex, signature: Hex, vault: Hex): Hex {
   const b = hexToBytes(signature);
   if (b.length !== 65) throw new Error("bad signature length");
-  let v = b[64] as number;
-  if (v < 27) v += 27;
+  const v = b[64] as number;
   if (v !== 27 && v !== 28) throw new Error("bad signature v");
-  v -= 27;
-  const sig = secp256k1.Signature.fromCompact(b.slice(0, 64)).addRecoveryBit(v);
+  const sig = secp256k1.Signature.fromCompact(b.slice(0, 64)).addRecoveryBit(v - 27);
   if (sig.s > SECP256K1_HALF_N) throw new Error("high-s signature (malleable)");
-  const pub = sig.recoverPublicKey(personalMessageHash(digest)).toRawBytes(false);
+  const pub = sig.recoverPublicKey(signedPaymentHash(vault, digest)).toRawBytes(false);
   return ("0x" + bytesToHex(keccak(pub.slice(1))).slice(26)) as Hex;
 }
 
@@ -240,7 +249,7 @@ export function buildMandateWitness(
     keystoreRoot: ctx.keystore.root,
   };
   const digest = paymentDigest(ctx, unsigned, nullifier, nextAcc);
-  const agentSignature = signDigest(agentPrivateKey, digest);
+  const agentSignature = signDigest(agentPrivateKey, digest, ctx.vault);
   return { witness: { ...unsigned, agentSignature }, nullifier, nextAccumulator: nextAcc, nextSpend: ns };
 }
 
