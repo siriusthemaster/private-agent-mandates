@@ -139,10 +139,12 @@ test("policy input validation", () => {
     ...base,
     perTxCapWei: 1n,
     dailyCapWei: 1n,
+    epochCapWei: 2n,
     allowlist: [...payees(META_A), { stealthMetaAddress: META_A, recipient: THIEF }],
   });
   assert.equal(two.allowlistLeaves.length, 2);
-  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, allowlist: [{ stealthMetaAddress: META_A, recipient: "0x12" as Hex }] }));
+  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n, epochCapWei: 2n, allowlist: [{ stealthMetaAddress: META_A, recipient: "0x12" as Hex }] }));
+  assert.throws(() => compilePolicy({ ...base, perTxCapWei: 1n, dailyCapWei: 1n }), /epochCap/);
 });
 
 test("merkle proofs verify for every leaf and fail for a wrong leaf", () => {
@@ -160,6 +162,7 @@ test("happy path witness is signed by the agent and bound to the next accumulato
     // recompute digest through recover: signer must equal agent
     (built as unknown as { digest?: Hex }).digest ?? digestOf(ctx, built),
     built.witness.agentSignature,
+    ctx.vault,
   ).toLowerCase(), agentAddr.toLowerCase());
   assert.equal(built.nextAccumulator, hashSpend(ctx.mandateId, built.nextSpend));
   assert.equal(built.nullifier, computeNullifier(ctx.mandateId, 1n, keccakHex(utf8("n1"))));

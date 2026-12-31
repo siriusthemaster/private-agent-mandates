@@ -11,6 +11,8 @@ Commitment-backed spending mandates for autonomous AI agents with depth-16 allow
 ## Contracts
 
 - protocol/src/PrivateAgentMandateVault.sol
+- protocol/script/DeployMandateVault.s.sol
+- protocol/sdk/src/cli.ts
 
 ## Limits
 

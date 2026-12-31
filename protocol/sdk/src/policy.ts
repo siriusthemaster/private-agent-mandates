@@ -32,8 +32,9 @@ export interface AgentPolicyInput {
    */
   dailyCapWei?: bigint;
   dailyCapUsd?: string;
-  /** Optional cap per keystore epoch (between kill-switch rotations). Defaults to no extra limit (2^128-1). */
+  /** Required cumulative cap per keystore epoch (between kill-switch rotations). Give exactly one of epochCapWei / epochCapUsd. */
   epochCapWei?: bigint;
+  epochCapUsd?: string;
   /** ETH price in USD used only locally to convert USD caps, e.g. "3200.50". */
   ethUsdPrice?: string;
   /**
@@ -220,10 +221,9 @@ export function compilePolicy(input: AgentPolicyInput, salt: Hex = randomSalt())
   assertHex32(salt, "salt");
   const perTxCap = resolveCap(input.perTxCapWei, input.perTxCapUsd, input.ethUsdPrice, "perTxCap");
   const dailyCap = resolveCap(input.dailyCapWei, input.dailyCapUsd, input.ethUsdPrice, "dailyCap");
-  const epochCap = input.epochCapWei ?? (1n << 128n) - 1n;
+  const epochCap = resolveCap(input.epochCapWei, input.epochCapUsd, input.ethUsdPrice, "epochCap");
   if (perTxCap === 0n || dailyCap === 0n) throw new Error("caps must be positive");
   if (perTxCap > dailyCap) throw new Error("per-tx cap exceeds daily cap");
-  // an epoch cap of 0 (or below the per-tx cap) silently yields a mandate that cannot pay
   if (epochCap <= 0n) throw new Error("epoch cap must be positive");
   if (epochCap < perTxCap) throw new Error("epoch cap is below the per-tx cap");
   if (dailyCap >= 1n << 256n || epochCap >= 1n << 256n) throw new Error("cap exceeds uint256");

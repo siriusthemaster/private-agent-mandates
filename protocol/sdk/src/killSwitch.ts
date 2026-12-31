@@ -1,13 +1,16 @@
 // EIP-8571-style keystore kill switch helpers: instant revocation and keystore-root rotation.
 // These only build calldata and local state transitions; they never sign or broadcast.
 import { keccak_256 } from "../vendor/hashes/sha3.js";
-import { type Hex, assertHex32, bytesToHex, hexToBytes } from "./bytes.ts";
+import { type Hex, assertAddress, assertHex32, bytesToHex, hexToBytes, word } from "./bytes.ts";
 import { keystoreRoot } from "./policy.ts";
 import type { KeystoreState } from "./mandateProver.ts";
 
 function selector(sig: string): Hex {
   return bytesToHex(keccak_256(new TextEncoder().encode(sig)).slice(0, 4));
 }
+
+/** Sentinel for `withdrawMandate`: withdraw whatever balance remains at execution time. */
+export const WITHDRAW_ALL = (1n << 256n) - 1n;
 
 export const SELECTORS = {
   revokeMandate: selector("revokeMandate(bytes32)"),
@@ -90,6 +93,31 @@ export function unpauseMandateCall(vault: Hex, mandateId: Hex): UnsignedCall {
     value: 0n,
     description:
       "Resume this mandate. Every witness signed before the resume becomes invalid; the epoch spend budget is kept.",
+  };
+}
+
+/** Owner call: withdraw funds from a mandate (defaults to `WITHDRAW_ALL` for a safe full exit). */
+export function withdrawMandateCall(
+  vault: Hex,
+  mandateId: Hex,
+  to: Hex,
+  amount: bigint = WITHDRAW_ALL,
+): UnsignedCall {
+  assertAddress(vault, "vault");
+  assertHex32(mandateId, "mandateId");
+  assertAddress(to, "to");
+  if (amount <= 0n || amount > WITHDRAW_ALL) throw new Error("invalid withdraw amount");
+  return {
+    to: vault,
+    data: (SELECTORS.withdrawMandate +
+      mandateId.slice(2) +
+      bytesToHex(word32(to)).slice(2) +
+      bytesToHex(word(amount)).slice(2)) as Hex,
+    value: 0n,
+    description:
+      amount === WITHDRAW_ALL
+        ? "Withdraw the full remaining balance of this mandate to the owner recipient."
+        : "Withdraw the specified wei amount from this mandate.",
   };
 }
 

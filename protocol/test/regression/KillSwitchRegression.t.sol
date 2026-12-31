@@ -206,7 +206,7 @@ contract KillSwitchRegressionTest is MandateFixture {
         bytes32 pc = vault.hashPolicy(_policy(policySalt));
         bytes32 sc = vault.hashSpend(id2, s0);
         vm.prank(owner2);
-        vault.registerMandate{value: 3 ether}(agent, pc, sc, keccak256("ks2"));
+        vault.registerMandate{value: 3 ether}(agent, pc, sc, keccak256("ks2"), 0);
 
         V.PaymentWitness memory w = _witness(META_A, 0, recipient, 1 ether, "same-nonce");
         // replaying mandate 1's witness on mandate 2 (same agent key, epoch, nonce and policy)
@@ -256,8 +256,8 @@ contract KillSwitchRegressionTest is MandateFixture {
         }
     }
 
-    /// ECDSA edge cases: v in {0, 1} is the same signature as {27, 28} (one nullifier, so no replay);
-    /// v outside that set, high s, a 64-byte EIP-2098 signature and r = s = 0 are all rejected.
+    /// ECDSA edge cases: only canonical v in {27, 28} is accepted; v in {0, 1}, v outside {27, 28},
+    /// high s, a 64-byte EIP-2098 signature and r = s = 0 are all rejected.
     function test_signatureEncodings() public {
         V.PaymentWitness memory w = _witness(META_A, 0, recipient, 0.5 ether, "sig");
         (bytes32 r, bytes32 s, uint8 v) = _parts(w.agentSignature);
@@ -280,11 +280,14 @@ contract KillSwitchRegressionTest is MandateFixture {
         (ok, sel) = _execCall(mandateId, _resign(w, abi.encodePacked(r, s, v, uint8(0))));
         assertFalse(ok, "66-byte signature rejected");
 
-        // v - 27 encoding is accepted once
+        // v - 27 encoding is rejected (strict canonical v in {27, 28})
         bytes memory low = abi.encodePacked(r, s, uint8(v - 27));
-        _exec(_resign(w, low));
+        (ok, sel) = _execCall(mandateId, _resign(w, low));
+        assertFalse(ok, "v = 0/1 rejected");
+        assertEq(sel, bad);
+        // canonical v in {27, 28} succeeds once and cannot replay
+        _exec(_resign(w, abi.encodePacked(r, s, v)));
         assertEq(recipient.balance, 0.5 ether);
-        // the other encoding of the same signature cannot replay: the accumulator moved and the nullifier is used
         (ok, sel) = _execCall(mandateId, _resign(w, abi.encodePacked(r, s, v)));
         assertFalse(ok);
         assertEq(sel, V.SpendAccumulatorMismatch.selector);

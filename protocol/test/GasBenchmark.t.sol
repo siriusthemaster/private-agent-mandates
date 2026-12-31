@@ -24,7 +24,7 @@ contract GasBenchmarkTest is MandateFixture {
 
         vm.prank(owner);
         uint256 g0 = gasleft();
-        vault.registerMandate{value: 1 ether}(agent, pc, bytes32(uint256(1)), keccak256("k"));
+        vault.registerMandate{value: 1 ether}(agent, pc, bytes32(uint256(1)), keccak256("k"), 1);
         uint256 registerGas = g0 - gasleft();
 
         V.PaymentWitness memory w = _witness(META_A, 0, recipient, 0.5 ether, "g1");

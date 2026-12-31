@@ -32,14 +32,20 @@ Measured by `protocol/test/GasBenchmark.t.sol` (`gasleft()` delta around each su
 
 | Function | Gas |
 | --- | ---: |
-| `registerMandate` | 206,668 |
-| `executeMandatePayment` (first payment of a mandate) | 236,954 |
-| `executeMandatePayment` (later payment) | 197,380 |
+| `registerMandate` | 206,940 |
+| `executeMandatePayment` (first payment of a mandate) | 236,955 |
+| `executeMandatePayment` (later payment) | 197,401 |
 | `rotateKeystoreRoot` | 45,328 |
 | `pauseMandate` (guardian) | 33,794 |
-| `revokeMandate` | 32,817 |
+| `revokeMandate` | 32,839 |
 
-Verification summary: `MandateVaultTest` (36 tests), `MandateVaultFuzzTest` (13 fuzz tests), `SdkParityTest` (5 cross-language parity tests), `MandateInvariantTest` (stateful handler, 0 reverts), `GasBenchmarkTest` and `HandlerCoverageTest` (1 each), 57 in total, and `protocol/sdk` (18/18 tests including 0-outbound-call and adversarial revocation/replay/stale-ASP checks).
+Verification summary: 10 Foundry suites / 78 tests (unit, fuzz, SDK parity, stateful single- and multi-mandate invariants, kill-switch and hardening regressions, gas benchmark), Halmos symbolic checks, Slither (`--fail-high`, 0 High), and `protocol/sdk` (28/28 tests + TypeScript typecheck, including 0-outbound-call checks).
+
+## Sepolia deployment
+
+A full lifecycle completed on Sepolia on 31 December 2026. See the [Sepolia release note and transaction evidence](docs/sepolia-2026-12-31.md).
+
+Vault: [Etherscan Sepolia](https://sepolia.etherscan.io/address/0x34fd14a4a5d675afe83b4fb92ce5fdcaf4354e53#code) · [Sourcify](https://repo.sourcify.dev/11155111/0x34FD14A4A5D675afe83B4fB92CE5FdcAF4354e53).
 
 ## What proofs and tests do not cover
 
