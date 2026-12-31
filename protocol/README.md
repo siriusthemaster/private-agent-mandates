@@ -152,7 +152,7 @@ epoch and daily spend never exceed the caps, a revoked mandate never executes, a
   still executes. No on-chain change removes this ordering risk. Mitigations: send kill-switch and pause
   transactions through a private relay, keep `perTxCap` and `dailyCap` small, and set a guardian key that
   can react without the owner key (a pause costs about the same gas as a revoke, measured above).
-- **Audits and formal proofs.** No external audit and no deployment. Halmos covers only the signature
+- **Audits and formal proofs.** No external audit and no mainnet deployment. A Sepolia lifecycle is documented in the [Sepolia release note](../docs/sepolia-2026-12-31.md). Halmos covers only the signature
   recovery and kill-switch access-control properties above, not the payment path. Tests are unit, fuzz,
   invariant and cross-language parity tests on the Foundry EVM.
 - **Native ETH only.** ERC-20 and HTTP 402 settlement adapters are not part of this build.
