@@ -267,8 +267,11 @@ test("resume finishes the last withdrawal without historical RPC data or a check
     const before = await txCount();
     const resumed = await run(dir, ["--resume-vault", vault]);
     assert.equal(resumed.code, 0, resumed.stderr);
-    const out = parseOutput(resumed.stdout) as { vault: string };
+    const out = parseOutput(resumed.stdout) as { vault: string; agent: string };
     assert.equal(out.vault.toLowerCase(), vault.toLowerCase());
+    const firstMandate = hashWords([domain("private-agent-mandate/id/v1"), SENDER as Hex, 0n]);
+    const stored = await call("eth_call", [{ to: vault, data: selector("getMandate(bytes32)") + firstMandate.slice(2) }, "latest"]) as string;
+    assert.equal(out.agent.toLowerCase(), ("0x" + stored.slice(2 + 64 + 24, 2 + 128)).toLowerCase());
     assert.equal(resumed.sends.length, 1);
     assert.equal(await txCount(), before + 1);
     assert.equal(BigInt(await call("eth_getBalance", [vault])), 0n);

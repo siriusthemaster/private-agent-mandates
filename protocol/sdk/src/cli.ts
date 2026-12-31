@@ -1074,6 +1074,12 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
   await step("withdrawMandate0", () => withdrawMandateCall(vault, mandateId, sender, WITHDRAW_ALL).data);
   await step("withdrawMandate1", () => withdrawMandateCall(vault, mandateId2, sender, WITHDRAW_ALL).data);
 
+  // A legacy resume without a checkpoint has no local agent key; report the agent stored on chain.
+  let reportedAgent: Hex = agentAddr;
+  if (legacySecond) {
+    const registered = wordsOf(await view("getMandate(bytes32)", [mandateId]))[1] as Hex;
+    reportedAgent = ("0x" + registered.slice(26).toLowerCase()) as Hex;
+  }
   rmSync(checkpointPath(vault), { force: true });
   console.log(
     JSON.stringify(
@@ -1081,7 +1087,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
         chainId: actualChain.toString(),
         vault,
         sender,
-        agent: agentAddr,
+        agent: reportedAgent,
         mandateId0: mandateId,
         mandateId1: mandateId2,
         ...(resume ? { resumed: true } : {}),
