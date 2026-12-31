@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { keccakHex, utf8 } from "../src/bytes.ts";
 
-const FAKE_CAST = "const fs = require(\"fs\");\nconst args = process.argv.slice(2);\nconst key = \"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\";\nconst ksIndex = args.indexOf(\"--keystore\");\nconst pfIndex = args.indexOf(\"--password-file\");\nconst record = { args, env: process.env };\nif (ksIndex >= 0) {\n  record.keystore = fs.readFileSync(args[ksIndex + 1], \"utf8\");\n  record.fileMode = fs.statSync(args[ksIndex + 1]).mode & 0o777;\n  record.dirMode = fs.statSync(require(\"path\").dirname(args[ksIndex + 1])).mode & 0o777;\n  record.passwordMode = fs.statSync(args[pfIndex + 1]).mode & 0o777;\n}\nfs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(record) + \"\\n\");\nconst mode = process.env.FAKE_MODE;\nfunction fail() {\n  if (mode === \"empty\") process.exit(1);\n  if (mode !== \"json\" && mode !== \"deploy\") {\n    console.error(\"Error: execution reverted, data: 0x2c49223e\");\n    console.error(\"leaked 0x\" + key + \" \" + key.toUpperCase());\n  }\n  if (mode === \"json\") {\n    console.log(JSON.stringify({ errors: [{ message: \"execution reverted, data: 0x2c49223e 0x\" + key }] }));\n  }\n  process.exit(1);\n}\nif (args[0] === \"wallet\") {\n  if (mode === \"address\") fail();\n  console.log(\"0x1111111111111111111111111111111111111111\");\n} else if (args[0] === \"abi-encode\" || args[0] === \"calldata\") {\n  console.log(\"0x12345678\");\n} else if (args[0] === \"send\") {\n  if (args.includes(\"--create\") && mode !== \"deploy\") {\n    console.log(JSON.stringify({ transactionHash: \"0x\" + \"11\".repeat(32), contractAddress: \"0x2222222222222222222222222222222222222222\", gasUsed: \"0x1\", status: \"0x1\" }));\n  } else fail();\n} else process.exit(2);\n";
+const FAKE_CAST = "const fs = require(\"fs\");\nconst args = process.argv.slice(2);\nconst key = \"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\";\nconst ksIndex = args.indexOf(\"--keystore\");\nconst pfIndex = args.indexOf(\"--password-file\");\nconst record = { args, env: process.env };\nif (ksIndex >= 0) {\n  record.keystore = fs.readFileSync(args[ksIndex + 1], \"utf8\");\n  record.fileMode = fs.statSync(args[ksIndex + 1]).mode & 0o777;\n  record.dirMode = fs.statSync(require(\"path\").dirname(args[ksIndex + 1])).mode & 0o777;\n  record.passwordMode = fs.statSync(args[pfIndex + 1]).mode & 0o777;\n}\nfs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(record) + \"\\n\");\nconst mode = process.env.FAKE_MODE;\nfunction fail() {\n  if (mode === \"empty\") process.exit(1);\n  if (mode !== \"json\" && mode !== \"deploy\") {\n    console.error(\"Error: execution reverted, data: 0x2c49223e\");\n    console.error(\"leaked 0x\" + key + \" \" + key.toUpperCase());\n  }\n  if (mode === \"json\") {\n    console.log(JSON.stringify({ errors: [{ message: \"execution reverted, data: 0x2c49223e 0x\" + key }] }));\n  }\n  process.exit(1);\n}\nif (args[0] === \"wallet\") {\n  if (mode === \"address\") fail();\n  console.log(\"0x1111111111111111111111111111111111111111\");\n} else if (args[0] === \"compute-address\") {\n  console.log(\"0x2222222222222222222222222222222222222222\");\n} else if (args[0] === \"abi-encode\" || args[0] === \"calldata\") {\n  console.log(\"0x12345678\");\n} else if (args[0] === \"send\") {\n  if (args.includes(\"--create\") && mode !== \"deploy\") {\n    console.log(\"0x\" + \"11\".repeat(32));\n  } else fail();\n} else process.exit(2);\n";
 
 // Public, deterministic test-only key. Never used on a public network.
 const BARE = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -16,6 +16,7 @@ let root: string;
 let server: Server;
 let url: string;
 let simulationReverts = true;
+let deployedNonce = false;
 
 before(async () => {
   root = mkdtempSync(join(tmpdir(), "mandates-cli-test-"));
@@ -37,6 +38,14 @@ before(async () => {
     req.on("end", () => {
       const d = JSON.parse(body) as { id: number; method: string };
       let out: unknown = { jsonrpc: "2.0", id: d.id, result: "0xaa36a7" };
+      const ok = (result: unknown) => ({ jsonrpc: "2.0", id: d.id, result });
+      if (d.method === "eth_getTransactionCount") out = ok(deployedNonce ? "0x1" : "0x0");
+      if (d.method === "eth_blockNumber") out = ok("0x1");
+      if (d.method === "eth_getBlockByNumber") out = ok({ timestamp: "0x1", transactions: [] });
+      if (d.method === "eth_getTransactionReceipt") {
+        deployedNonce = true;
+        out = ok({ transactionHash: "0x" + "11".repeat(32), contractAddress: "0x2222222222222222222222222222222222222222", gasUsed: "0x1", status: "0x1", blockNumber: "0x1" });
+      }
       if (d.method === "eth_call") {
         out = simulationReverts
           ? { jsonrpc: "2.0", id: d.id, error: { code: 3, message: "execution reverted " + KEY, data: keccakHex(utf8("NotOwnerOrGuardian()")).slice(0, 10) } }
@@ -60,6 +69,7 @@ after(async () => {
 type Recorded = { args: string[]; env: Record<string, string>; keystore?: string; fileMode?: number; dirMode?: number; passwordMode?: number };
 
 async function run(mode: string, signer = ["--private-key-env", "SEPOLIA_PK"], key = KEY) {
+  deployedNonce = false;
   const dir = mkdtempSync(join(root, "run-"));
   const log = join(dir, "log.jsonl");
   const child = spawn(process.execPath, [
@@ -69,6 +79,9 @@ async function run(mode: string, signer = ["--private-key-env", "SEPOLIA_PK"], k
     env: {
       PATH: join(root, "bin") + delimiter + (process.env["PATH"] ?? ""),
       TMPDIR: dir,
+      HOME: dir,
+      MANDATES_CYCLE_STATE_DIR: join(dir, "cycle-state"),
+      MANDATES_CLI_DELAY_MS: "5",
       FAKE_LOG: log,
       FAKE_MODE: mode,
       SEPOLIA_PK: key,
