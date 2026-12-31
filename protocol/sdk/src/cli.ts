@@ -637,6 +637,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
     chainId: string; sender: Hex; agentKeyHex: Hex;
     policy: SavedPolicy; spend: Spend; spend2: Spend; ksRoot: Hex;
     startBlock: string;
+    afterSpend?: Spend;
   };
 
   const payee = sender; // pay back to our own test address so no test ETH is lost
@@ -657,6 +658,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
   let spend: Spend = { epoch: 1n, day: 0n, spentToday: 0n, spentEpoch: 0n, salt: randomSalt() };
   let spend2: Spend = { epoch: 1n, day: 0n, spentToday: 0n, spentEpoch: 0n, salt: randomSalt() };
   let ksRoot: Hex = randomSalt();
+  let savedAfterSpend: Spend | undefined;
   let cycleStartBlock = ((await rpc(url, "eth_blockNumber")) as string);
   const mandateId = hashWords([MANDATE_ID_DOMAIN, sender, 0n]);
   const mandateId2 = hashWords([MANDATE_ID_DOMAIN, sender, 1n]);
@@ -678,7 +680,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
     const path = checkpointPath(v);
     const tmp = path + "." + randomUUID() + ".tmp";
     const content = JSON.stringify(
-      { chainId: actualChain.toString(), sender, agentKeyHex, policy, spend, spend2, ksRoot, startBlock: cycleStartBlock },
+      { chainId: actualChain.toString(), sender, agentKeyHex, policy, spend, spend2, ksRoot, startBlock: cycleStartBlock, afterSpend: savedAfterSpend },
       (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value,
     );
     writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
@@ -692,8 +694,6 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
   let history: Log[] = [];
   let legacySecond = false;
   const topic = (sig: string): string => keccakHex(utf8(sig));
-  const events = (sig: string, id?: Hex): Log[] =>
-    history.filter((l) => l.topics[0] === topic(sig) && (!id || l.topics[1]?.toLowerCase() === id.toLowerCase()));
 
   const sel = (sig: string): string => keccakHex(utf8(sig)).slice(0, 10);
   const view = async (sig: string, args: string[] = []): Promise<Hex> => {
@@ -736,7 +736,6 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
     activeVault = vault;
     cycleMaxAge = BigInt(await view("ASP_ROOT_MAX_AGE()"));
 
-    const head = BigInt((await rpc(url, "eth_blockNumber")) as string);
     const savedPath = checkpointPath(vault);
     let saved: Checkpoint | undefined;
     if (existsSync(savedPath)) {
@@ -752,6 +751,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
       });
       spend = restoreSpend(raw.spend);
       spend2 = restoreSpend(raw.spend2);
+      if (raw.afterSpend) savedAfterSpend = restoreSpend(raw.afterSpend);
       ksRoot = raw.ksRoot;
       cycleStartBlock = raw.startBlock;
       setAgent(raw.agentKeyHex);
@@ -765,62 +765,91 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
     if (countMandates > 2n) throw new Error("resume vault contains mandates that are not part of this cycle");
     const m0 = wordsOf(await view("getMandate(bytes32)", [mandateId]));
 
-    if (rootSet || countMandates > 0n) {
-      let end = head;
+    const m1 = wordsOf(await view("getMandate(bytes32)", [mandateId2]));
+    if (countMandates > 0n && BigInt(m0[0] as Hex) !== BigInt(sender)) {
+      throw new Error("resume vault mandate belongs to a different owner");
+    }
+    if (countMandates > 1n && BigInt(m1[0] as Hex) !== BigInt(sender)) {
+      throw new Error("resume vault second mandate belongs to a different owner");
+    }
+
+    // Reconstruct progress from current contract state; pruned RPCs may reject log queries.
+    const paused = BigInt(m0[10] as Hex) !== 0n;
+    const revoked = BigInt(m0[8] as Hex) !== 0n;
+    const keystoreNonce = BigInt(m0[6] as Hex);
+    const paid = BigInt(m0[7] as Hex) > 0n;
+    if (rootSet) done.add("setAspRoot");
+    if (countMandates >= 1n) done.add("registerAndFund");
+    if (countMandates >= 1n && BigInt(m0[11] as Hex) !== 0n) done.add("setGuardian");
+    if (paid) done.add("payment");
+    if (paused || revoked || keystoreNonce > 0n || countMandates >= 2n) done.add("pause");
+    if ((!paused && (keystoreNonce > 0n || revoked)) || countMandates >= 2n) done.add("unpause");
+    if (revoked) done.add("revoke");
+    if (countMandates >= 2n) {
+      done.add("registerSecondForAspExpiry");
+      for (const [index, id] of [mandateId, mandateId2].entries()) {
+        if (BigInt(await view("mandateBalance(bytes32)", [id])) === 0n) {
+          done.add("withdrawMandate" + index);
+        }
+      }
+    }
+
+    const finalStage = revoked && countMandates >= 2n;
+    if (paid && savedAfterSpend && same(hashSpend(mandateId, savedAfterSpend), m0[3])) {
+      spend = savedAfterSpend;
+      ksRoot = m0[4] as Hex;
+    } else if (paid && saved && finalStage) {
+      // The revoked mandate refuses every payment before inspecting the witness.
+      ksRoot = m0[4] as Hex;
+    } else if (paid && finalStage && !saved) {
+      // Older cycles have no checkpoint. Once the first mandate is revoked and
+      // the second exists, current state is sufficient to finish both withdrawals.
+      ksRoot = m0[4] as Hex;
+    } else if (paid) {
+      // Legacy checkpoint-free cycle before the final stage: recover the payment
+      // opening from a bounded log range, using an archive RPC if necessary.
+      const head = BigInt((await rpc(url, "eth_blockNumber")) as string);
       const lower = saved ? BigInt(saved.startBlock) : 0n;
-      let found = false;
-      for (let chunk = 0; chunk < 20 && end >= lower; chunk++) {
-        let begin = end >= 9999n ? end - 9999n : 0n;
+      let end = head;
+      let width = 1000n;
+      let historyUrl = url;
+      let switched = false;
+      const paymentTopic = topic("MandatePaymentExecuted(bytes32,bytes32,address,uint256,bytes32,uint64)");
+      for (let chunk = 0; chunk < 400 && end >= lower; chunk++) {
+        let begin = end >= width - 1n ? end - (width - 1n) : 0n;
         if (begin < lower) begin = lower;
-        const logs = (await rpc(url, "eth_getLogs", [{
-          address: vault, fromBlock: "0x" + begin.toString(16), toBlock: "0x" + end.toString(16),
-        }])) as Log[];
-        history = [...logs, ...history];
-        if (logs.length) found = true;
-        if (!saved && found && logs.length === 0) break;
+        try {
+          const logs = (await rpcOnce(historyUrl, "eth_getLogs", [{
+            address: vault,
+            fromBlock: "0x" + begin.toString(16),
+            toBlock: "0x" + end.toString(16),
+            topics: [paymentTopic, mandateId],
+          }])) as Log[];
+          history.push(...logs);
+          if (logs.length) break;
+        } catch (error) {
+          if (!switched && actualChain === 11155111n) {
+            const archive = "https://rpc.sepolia.ethpandaops.io";
+            const chain = BigInt((await rpcOnce(archive, "eth_chainId")) as string);
+            if (chain !== actualChain) throw new Error("archive RPC chain id mismatch");
+            historyUrl = archive;
+            switched = true;
+            console.error("RPC could not provide historical logs; reading history from " + archive);
+            continue;
+          }
+          if (width > 100n) {
+            width = width / 2n < 100n ? 100n : width / 2n;
+            continue;
+          }
+          throw error;
+        }
         if (begin === lower || begin === 0n) break;
         end = begin - 1n;
       }
-      if (rootSet && events("AspRootUpdated(bytes32,uint64,uint64)").length === 0) {
-        throw new Error("could not find resume vault history in recent blocks");
-      }
-    }
-
-    const record = (name: string, sig: string, id?: Hex): boolean => {
-      const e = events(sig, id)[0];
-      if (e) txs[name] = e.transactionHash;
-      return !!e;
-    };
-    if (rootSet) {
-      done.add("setAspRoot");
-      record("setAspRoot", "AspRootUpdated(bytes32,uint64,uint64)");
-    }
-    if (countMandates >= 1n) {
-      done.add("registerAndFund");
-      record("registerAndFund", "MandateRegistered(bytes32,address,address,bytes32,bytes32,bytes32)", mandateId);
-    }
-    if (record("setGuardian", "GuardianSet(bytes32,address)", mandateId)) done.add("setGuardian");
-    const paid = record("payment", "MandatePaymentExecuted(bytes32,bytes32,address,uint256,bytes32,uint64)", mandateId);
-    if (paid) done.add("payment");
-    if (record("pause", "MandatePausedBy(bytes32,address)", mandateId)) done.add("pause");
-    if (record("unpause", "MandateUnpaused(bytes32,uint64,uint64)", mandateId)) done.add("unpause");
-    if (record("revoke", "MandateRevoked(bytes32,uint64,uint64)", mandateId)) done.add("revoke");
-    if (countMandates >= 2n) {
-      done.add("registerSecondForAspExpiry");
-      record("registerSecondForAspExpiry", "MandateRegistered(bytes32,address,address,bytes32,bytes32,bytes32)", mandateId2);
-    }
-    for (const [index, id] of [mandateId, mandateId2].entries()) {
-      const name = "withdrawMandate" + index;
-      if (record(name, "MandateWithdrawn(bytes32,address,uint256)", id)) {
-        if (BigInt(await view("mandateBalance(bytes32)", [id])) !== 0n) {
-          throw new Error("resume vault mandate has an unexpected remaining balance");
-        }
-        done.add(name);
-      }
-    }
-
-    if (paid) {
-      const payment = (await rpc(url, "eth_getTransactionByHash", [txs["payment"]])) as ChainTx | null;
+      const paymentLog = history[0];
+      if (!paymentLog) throw new Error("could not find previous payment; cannot resume this vault from current state");
+      txs["payment"] = paymentLog.transactionHash;
+      const payment = (await rpc(historyUrl, "eth_getTransactionByHash", [paymentLog.transactionHash])) as ChainTx | null;
       if (!payment) throw new Error("could not read previous payment transaction");
       const w = wordsOf("0x" + payment.input.slice(10));
       const base = Number(BigInt(w[1] as Hex)) / 32;
@@ -836,8 +865,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
       if (!same(hashPolicy(policy), m0[2]) || !same(policy.allowlistRoot, allowTree.root)) {
         throw new Error("previous payment does not match resume vault policy");
       }
-      const paymentReceipt = (await rpc(url, "eth_getTransactionReceipt", [txs["payment"]])) as Receipt;
-      const paymentBlock = (await rpc(url, "eth_getBlockByNumber", [paymentReceipt.blockNumber, false])) as { timestamp: string };
+      const paymentBlock = (await rpc(historyUrl, "eth_getBlockByNumber", [paymentLog.blockNumber, false])) as { timestamp: string };
       const previous: Spend = {
         epoch: BigInt(at(7)), day: BigInt(at(8)), spentToday: BigInt(at(9)),
         spentEpoch: BigInt(at(10)), salt: at(11),
@@ -970,9 +998,9 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
     }
     const current = (await rpc(url, "eth_getBlockByNumber", ["latest", false])) as { timestamp: string };
     const p1 = buildPayCalldata(mandateId, spend, 1n, 0n, BigInt(current.timestamp));
-    // Persist the resulting witness opening before submitting, together with a
-    // separate initial opening is unnecessary: on failure the chain tells us
-    // whether the initial or resulting commitment is current.
+    // Save the resulting spend opening first so a restart can compare it with current state.
+    savedAfterSpend = p1.next;
+    saveCheckpoint(vault);
     await step("payment", p1.calldata);
     spend = p1.next;
   }
@@ -1064,6 +1092,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
       2,
     ),
   );
+  console.log("SUCCESS: cycle completed on vault " + vault + "; both mandates fully withdrawn.");
 }
 
 async function main(): Promise<void> {

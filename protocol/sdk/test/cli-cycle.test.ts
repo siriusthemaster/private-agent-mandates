@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { keccakHex, utf8 } from "../src/bytes.ts";
+import { type Hex, domain, hashWords, keccakHex, utf8 } from "../src/bytes.ts";
 
 const KEY = "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"; // local test key only
 const SENDER = "0x639d6caadB5617d324c1Ad0BEcB16262fc58Ce5F";
@@ -31,6 +31,8 @@ let proxy = "";
 let runNo = 0;
 let lag = false;
 let lagReads = 0;
+let pruned = false;
+let historicalRequests = 0;
 
 async function call(method: string, params: unknown[] = []): Promise<any> {
   const res = await fetch(direct, {
@@ -73,7 +75,11 @@ before(async () => {
       try {
         const d = JSON.parse(body) as { id: number; method: string; params: unknown[] };
         let response: string;
-        if (d.method === "eth_getTransactionCount" && d.params[1] === "pending" && lag && lagReads++ > 0) {
+        if (pruned && (d.method === "eth_getLogs" || d.method === "eth_getTransactionByHash" ||
+            (d.method === "eth_getBlockByNumber" && d.params[0] !== "latest"))) {
+          historicalRequests++;
+          response = JSON.stringify({ jsonrpc: "2.0", id: d.id, error: { code: -32000, message: "pruned history unavailable" } });
+        } else         if (d.method === "eth_getTransactionCount" && d.params[1] === "pending" && lag && lagReads++ > 0) {
           const n = BigInt(await call(d.method, d.params));
           response = JSON.stringify({ jsonrpc: "2.0", id: d.id, result: "0x" + (n > 0n ? n - 1n : 0n).toString(16) });
         } else {
@@ -153,6 +159,13 @@ function nonce(args: string[]): number {
 }
 const txCount = async (): Promise<number> => Number(BigInt(await call("eth_getTransactionCount", [SENDER, "latest"])));
 
+function parseOutput(stdout: string): any {
+  const lines = stdout.trimEnd().split(String.fromCharCode(10));
+  const last = lines.pop() as string;
+  assert.match(last, /^SUCCESS: cycle completed on vault 0x[0-9a-fA-F]{40}; both mandates fully withdrawn\.$/);
+  return JSON.parse(lines.join(String.fromCharCode(10)));
+}
+
 function vaultFromError(stderr: string): string {
   const m = stderr.match(/Vault deployed by this cycle: (0x[0-9a-fA-F]{40})/);
   assert(m, stderr);
@@ -171,7 +184,7 @@ test("CLI retries transient errors without duplicating transactions and preserve
   ];
   const r = await run(dir, [], faults);
   assert.equal(r.code, 0, r.stderr);
-  const out = JSON.parse(r.stdout) as { vault: string; checks: Record<string, boolean>; txs: Record<string, string> };
+  const out = parseOutput(r.stdout) as { vault: string; checks: Record<string, boolean>; txs: Record<string, string> };
   assert.equal(Object.keys(out.txs).length, 11);
   assert.deepEqual(out.checks, { pausedBlocked: true, revokedBlocked: true, aspExpiryBlocked: true });
   assert.equal(await txCount(), initial + 11);
@@ -222,7 +235,7 @@ for (const legacy of [false, true]) {
     const before = await txCount();
     const resumed = await run(dir, ["--resume-vault", vault]);
     assert.equal(resumed.code, 0, resumed.stderr);
-    const out = JSON.parse(resumed.stdout) as { vault: string; resumed: boolean; checks: Record<string, boolean> };
+    const out = parseOutput(resumed.stdout) as { vault: string; resumed: boolean; checks: Record<string, boolean> };
     assert.equal(out.vault.toLowerCase(), vault.toLowerCase());
     assert.equal(out.resumed, true);
     assert.deepEqual(out.checks, { pausedBlocked: true, revokedBlocked: true, aspExpiryBlocked: true });
@@ -236,3 +249,55 @@ for (const legacy of [false, true]) {
     assert.equal(again.sends.length, 0);
   });
 }
+
+test("resume finishes the last withdrawal without historical RPC data or a checkpoint", { skip, timeout: 120000 }, async () => {
+  const dir = mkdtempSync(join(root, "pruned-"));
+  lag = false;
+  const second = hashWords([domain("private-agent-mandate/id/v1"), SENDER as Hex, 1n]);
+  const withdraw = selector("withdrawMandate(bytes32,address,uint256)") + second.slice(2);
+  const first = await run(dir, [], [{ selector: withdraw, kind: "stop" }]);
+  assert.equal(first.code, 1, first.stderr);
+  const vault = vaultFromError(first.stderr);
+  rmSync(join(dir, "state"), { recursive: true, force: true });
+  assert.equal(BigInt(await call("eth_getBalance", [vault])), 100000000000000n);
+
+  pruned = true;
+  historicalRequests = 0;
+  try {
+    const before = await txCount();
+    const resumed = await run(dir, ["--resume-vault", vault]);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    const out = parseOutput(resumed.stdout) as { vault: string };
+    assert.equal(out.vault.toLowerCase(), vault.toLowerCase());
+    assert.equal(resumed.sends.length, 1);
+    assert.equal(await txCount(), before + 1);
+    assert.equal(BigInt(await call("eth_getBalance", [vault])), 0n);
+
+    const again = await run(dir, ["--resume-vault", vault]);
+    assert.equal(again.code, 0, again.stderr);
+    parseOutput(again.stdout);
+    assert.equal(again.sends.length, 0);
+    assert.equal(historicalRequests, 0);
+  } finally {
+    pruned = false;
+  }
+});
+
+test("checkpoint resumes after payment without historical RPC data", { skip, timeout: 120000 }, async () => {
+  const dir = mkdtempSync(join(root, "pruned-checkpoint-"));
+  lag = false;
+  const first = await run(dir, [], [{ selector: selector("pauseMandate(bytes32)"), kind: "stop" }]);
+  assert.equal(first.code, 1, first.stderr);
+  const vault = vaultFromError(first.stderr);
+  pruned = true;
+  historicalRequests = 0;
+  try {
+    const resumed = await run(dir, ["--resume-vault", vault]);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    parseOutput(resumed.stdout);
+    assert.equal(historicalRequests, 0);
+    assert.equal(BigInt(await call("eth_getBalance", [vault])), 0n);
+  } finally {
+    pruned = false;
+  }
+});
