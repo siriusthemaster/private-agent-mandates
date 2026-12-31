@@ -3,12 +3,15 @@
 // and runs a full testnet lifecycle (deploy, ASP publish, register+fund, guardian,
 // pay, pause, unpause, revoke, ASP expiry, withdraw-all) with strict chain-ID checks.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { createCipheriv, randomBytes, randomUUID, scryptSync } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { secp256k1 } from "../vendor/curves/secp256k1.js";
 import {
   type Hex,
   assertAddress,
+  concat,
   assertHex32,
   domain,
   hashWords,
@@ -77,12 +80,185 @@ async function rpc(url: string, method: string, params: unknown[] = []): Promise
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   const d = (await res.json()) as { result?: unknown; error?: { message?: string; data?: string } };
-  if (d.error) throw new Error(d.error.message ?? JSON.stringify(d.error));
+  if (d.error) {
+    const message = d.error.message ?? JSON.stringify(d.error);
+    throw new Error(d.error.data ? message + " (" + JSON.stringify(d.error.data) + ")" : message);
+  }
   return d.result;
 }
 
+const secretValues = new Set<string>();
+let signerDir: string | undefined;
+let signerPassword: string | undefined;
+let cyclePkEnv: string | undefined;
+let activeVault: Hex | undefined;
+let failedCall: { url: string; from: string; to: string | null; data: string; valueWei: bigint } | undefined;
+
+const ARTIFACT_PATH = resolve(import.meta.dirname, "../../out/PrivateAgentMandateVault.sol/PrivateAgentMandateVault.json");
+
+function rememberSecret(value: string | undefined): void {
+  if (value) secretValues.add(value);
+}
+
+function redact(text: string): string {
+  const values = new Set<string>();
+  for (const value of secretValues) {
+    values.add(value);
+    const bare = value.replace(/^0x/i, "");
+    if (bare) values.add(bare);
+  }
+  let out = text;
+  for (const value of [...values].sort((a, b) => b.length - a.length)) {
+    const escaped = value.replace(/[.*+?^$|()\[\]{}\\]/g, "\\$&");
+    out = out.replace(new RegExp(escaped, "gi"), "[REDACTED]");
+  }
+  return out;
+}
+
+function cleanupSigner(): void {
+  if (signerDir) {
+    rmSync(signerDir, { recursive: true, force: true });
+    signerDir = undefined;
+  }
+}
+
+process.once("exit", cleanupSigner);
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.once(signal, () => {
+    cleanupSigner();
+    process.exit(1);
+  });
+}
+
+// Foundry 1.9/1.10 do not read ETH_PRIVATE_KEY. Use an encrypted, private
+// temporary keystore so the raw key never appears in a child process argument.
+function createTemporarySigner(privateKey: string): string[] {
+  if (!/^(0x)?[0-9a-fA-F]{64}$/.test(privateKey)) {
+    throw new Error("private key environment variable must contain a 32-byte hex key");
+  }
+  const key = Buffer.from(privateKey.replace(/^0x/i, ""), "hex");
+  try {
+    const scalar = BigInt("0x" + key.toString("hex"));
+    const order = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    if (scalar === 0n || scalar >= order) throw new Error("private key environment variable contains an invalid key");
+    signerDir = mkdtempSync(join(tmpdir(), "mandates-signer-"));
+    signerPassword = randomBytes(32).toString("hex");
+    rememberSecret(signerPassword);
+    const salt = randomBytes(32);
+    const iv = randomBytes(16);
+    const n = 16384, r = 8, p = 1;
+    const derived = scryptSync(signerPassword, salt, 32, { N: n, r, p });
+    const cipher = createCipheriv("aes-128-ctr", derived.subarray(0, 16), iv);
+    const ciphertext = Buffer.concat([cipher.update(key), cipher.final()]);
+    const mac = keccakHex(concat([derived.subarray(16), ciphertext])).slice(2);
+    derived.fill(0);
+    const path = join(signerDir, "keystore.json");
+    const passwordPath = join(signerDir, "password");
+    writeFileSync(path, JSON.stringify({
+      version: 3,
+      id: randomUUID(),
+      crypto: {
+        ciphertext: ciphertext.toString("hex"),
+        cipherparams: { iv: iv.toString("hex") },
+        cipher: "aes-128-ctr",
+        kdf: "scrypt",
+        kdfparams: { dklen: 32, salt: salt.toString("hex"), n, r, p },
+        mac,
+      },
+    }), { mode: 0o600, flag: "wx" });
+    writeFileSync(passwordPath, signerPassword, { mode: 0o600, flag: "wx" });
+    return ["--keystore", path, "--password-file", passwordPath];
+  } finally {
+    key.fill(0);
+  }
+}
+
+type AbiParam = { name?: string; type: string; components?: AbiParam[] };
+type AbiEntry = { type: string; name?: string; inputs?: AbiParam[] };
+
+function abiType(param: AbiParam): string {
+  if (param.type.startsWith("tuple")) {
+    return "(" + (param.components ?? []).map(abiType).join(",") + ")" + param.type.slice(5);
+  }
+  return param.type;
+}
+
+function decodeRevert(text: string): string[] {
+  const names = new Map<string, string>();
+  try {
+    const artifact = JSON.parse(readFileSync(ARTIFACT_PATH, "utf8")) as { abi: AbiEntry[] };
+    for (const entry of artifact.abi ?? []) {
+      if (entry.type !== "error" || !entry.name) continue;
+      const sig = entry.name + "(" + (entry.inputs ?? []).map(abiType).join(",") + ")";
+      names.set(keccakHex(utf8(sig)).slice(0, 10), sig);
+    }
+  } catch {
+    // Diagnostics must still be printed if the artifact is unavailable.
+  }
+  const found = new Set<string>();
+  for (const match of text.matchAll(/0x([0-9a-fA-F]{8})([0-9a-fA-F]*)/g)) {
+    const selector = "0x" + (match[1] as string).toLowerCase();
+    const rest = match[2] as string;
+    const name = names.get(selector);
+    if (name) found.add(name);
+    try {
+      if (selector === "0x08c379a0" && rest.length >= 128) {
+        const offset = Number(BigInt("0x" + rest.slice(0, 64))) * 2;
+        const len = Number(BigInt("0x" + rest.slice(offset, offset + 64)));
+        const bytes = rest.slice(offset + 64, offset + 64 + len * 2);
+        found.add("Error(" + Buffer.from(bytes, "hex").toString("utf8") + ")");
+      } else if (selector === "0x4e487b71" && rest.length >= 64) {
+        found.add("Panic(0x" + BigInt("0x" + rest.slice(0, 64)).toString(16) + ")");
+      }
+    } catch {
+      // Ignore malformed revert data.
+    }
+  }
+  return [...found];
+}
+
 function cast(args: string[]): string {
-  return execFileSync("cast", args, { encoding: "utf8" }).trim();
+  const env = { ...process.env };
+  rememberSecret(process.env["ETH_PRIVATE_KEY"]);
+  if (cyclePkEnv) delete env[cyclePkEnv];
+  delete env["ETH_PRIVATE_KEY"];
+  try {
+    return execFileSync("cast", args, {
+      encoding: "utf8",
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    }).trim();
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException & {
+      stderr?: string | Buffer;
+      stdout?: string | Buffer;
+      status?: number | null;
+      signal?: string | null;
+    };
+    const shown = args.map((raw) => redact(raw)).map((arg) => (arg.length > 256 ? arg.slice(0, 10) + "...[" + arg.length + " chars]" : arg));
+    const lines = ["Command failed: cast " + shown.join(" ")];
+    if (e.code) lines.push("Error: " + e.code);
+    else if (e.signal) lines.push("Signal: " + e.signal);
+    else if (e.status !== undefined && e.status !== null) lines.push("Exit code: " + e.status);
+    const stderr = (e.stderr ?? "").toString().trim();
+    let stdout = (e.stdout ?? "").toString().trim();
+    // cast --json reports some failures on stdout rather than stderr.
+    try {
+      const parsed = JSON.parse(stdout) as { errors?: { message?: string }[] };
+      if (Array.isArray(parsed.errors)) {
+        const messages = [...new Set(parsed.errors.map((x) => x.message ?? "").filter(Boolean))];
+        if (messages.length) stdout = messages.join("\n");
+      }
+    } catch {
+      // Keep non-JSON output as returned.
+    }
+    if (stderr) lines.push("cast stderr:\n" + stderr);
+    if (stdout && stdout !== stderr) lines.push("cast stdout:\n" + stdout);
+    if (!stderr && !stdout) lines.push("cast returned no error output");
+    const decoded = decodeRevert(stderr + "\n" + stdout);
+    if (decoded.length) lines.push("Decoded revert: " + decoded.join(", "));
+    throw new Error(redact(lines.join("\n")));
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -217,10 +393,14 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
   if (!account && !pkEnv) {
     throw new Error("provide --account <foundry-keystore> or --private-key-env <ENV_VAR>");
   }
+  if (pkEnv && !process.env[pkEnv]) throw new Error("env var " + pkEnv + " is empty");
+  if (pkEnv) {
+    cyclePkEnv = pkEnv;
+    rememberSecret(process.env[pkEnv]);
+  }
   const signerArgs = account
     ? ["--account", account]
-    : ["--private-key", process.env[pkEnv as string] ?? ""];
-  if (pkEnv && !process.env[pkEnv]) throw new Error("env var " + pkEnv + " is empty");
+    : createTemporarySigner(process.env[pkEnv as string] as string);
 
   const aspMaxAge = BigInt(flags["asp-max-age"] ?? "45");
   const fundWei = BigInt(flags["fund-wei"] ?? "300000000000000"); // 0.0003 ETH
@@ -228,7 +408,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
   const anvilWarp = flags["anvil-warp"] === "true";
 
   const sender = cast(["wallet", "address", ...signerArgs]) as Hex;
-  const artifactPath = resolve(import.meta.dirname, "../../out/PrivateAgentMandateVault.sol/PrivateAgentMandateVault.json");
+  const artifactPath = ARTIFACT_PATH;
   const artifact = JSON.parse(readFileSync(artifactPath, "utf8")) as { bytecode: { object: string } };
   const ctorArgs = cast(["abi-encode", "constructor(address,uint256)", sender, aspMaxAge.toString()]);
   const creationCode = artifact.bytecode.object + ctorArgs.slice(2);
@@ -241,7 +421,14 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
     } else {
       args.push(to, data);
     }
-    const out = JSON.parse(cast(args)) as { transactionHash: string; contractAddress?: string; gasUsed: string; status: string };
+    let raw: string;
+    try {
+      raw = cast(args);
+    } catch (error) {
+      failedCall = { url, from: sender, to, data, valueWei };
+      throw error;
+    }
+    const out = JSON.parse(raw) as { transactionHash: string; contractAddress?: string; gasUsed: string; status: string };
     if (out.status !== "0x1") throw new Error("transaction reverted: " + out.transactionHash);
     return { txHash: out.transactionHash, contractAddress: out.contractAddress, gasUsed: BigInt(out.gasUsed).toString() };
   };
@@ -249,6 +436,7 @@ async function cmdCycle(flags: Record<string, string>): Promise<void> {
   const txs: Record<string, string> = {};
   const dep = sendTx(null, creationCode);
   const vault = dep.contractAddress as Hex;
+  activeVault = vault;
   if (!vault) throw new Error("deploy returned no contractAddress");
   txs.deploy = dep.txHash;
 
@@ -500,7 +688,35 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+main().catch(async (err) => {
+  cleanupSigner();
+  let message = err instanceof Error ? err.message : String(err);
+  if (failedCall) {
+    // Read-only simulation: never resend a transaction after an uncertain failure.
+    try {
+      const f = failedCall;
+      const call: Record<string, string> = { from: f.from, data: f.data, value: "0x" + f.valueWei.toString(16) };
+      if (f.to !== null) call["to"] = f.to;
+      const res = await fetch(f.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [call, "latest"] }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const d = await res.json() as { error?: { message?: string; data?: unknown } };
+      if (d.error) {
+        const detail = JSON.stringify(d.error);
+        message += "\nRead-only eth_call: " + detail;
+        const decoded = decodeRevert(detail);
+        if (decoded.length) message += "\nDecoded revert: " + decoded.join(", ");
+      } else {
+        message += "\nRead-only eth_call now succeeds; check the cast error above.";
+      }
+    } catch (simError) {
+      message += "\nRead-only eth_call unavailable: " + (simError instanceof Error ? simError.message : String(simError));
+    }
+  }
+  if (activeVault) message += "\nVault deployed by this cycle: " + activeVault;
+  console.error(redact(message));
   process.exit(1);
-});
+}).finally(cleanupSigner);
